@@ -15,16 +15,16 @@ selection:
 
 import:
   process_id: "locomo/conv-26"
-  clean_output: false
+  clean_output: true
   episode_max_workers: 6
 
 warmup:
   scene_max_workers: 6
   scene_fact_max_workers: 6
-  force: false
+  force: true
 
 eval:
-  test_id: new_baseline__conv-26
+  test_id: new_baseline__conv-26—direct
   memory_agent_config: config/agents/memory/locomo_eval_memory_agent_full_mode_E2.yaml
   model_key: memory_agent
   prediction_key: memory_agent_prediction
