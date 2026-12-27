@@ -4,7 +4,7 @@
 
 # MSub
 
-**MindSubstrata** —— 让 AI 涌现活人感的去中心化无意识认知运行时
+**MindSubstrata** —— 承载连续心智的无意识基底与去中心化认知运行时
 
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square&logo=python&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/Runtime%20Deps-0%20(Stdlib%20Only)-34d399?style=flat-square)
@@ -14,7 +14,7 @@
 
 </div>
 
-> 原名 **M-Agent**（始于对记忆与活人感的探索；早期中心化责任主体版本存档于标签 `v0.4-subject-runtime`）。  
+> 原名 **M-Agent**（始于对记忆与主体连续在场的探索；早期中心化责任主体版本存档于标签 `v0.4-subject-runtime`）。  
 > **平滑兼容**：新代码与配置统一使用 `msub` / `MSUB_*`，同时 `.env` 加载器完全向后兼容旧版 `M_AGENT_*` 变量名，无需立即改动现有私有配置。
 
 ---

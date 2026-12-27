@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "msub"
 version = "1.0.0.dev0"
-description = "MSub (MindSubstrata): decentralized unconscious container and continuous-time GWT runtime for living LLM minds."
+description = "MSub (MindSubstrata): decentralized unconscious substrate and continuous-time cognitive runtime."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
