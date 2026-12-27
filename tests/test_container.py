@@ -5,9 +5,9 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from m_agent.contracts import BroadcastPacket, RuntimeContext, SignalKind
-from m_agent.core import UnconsciousContainer, VirtualClock
-from m_agent.subsystems import BaseSubsystem
+from msub.contracts import BroadcastPacket, RuntimeContext, SignalKind
+from msub.core import UnconsciousContainer, VirtualClock
+from msub.subsystems import BaseSubsystem
 
 
 class _Probe(BaseSubsystem):

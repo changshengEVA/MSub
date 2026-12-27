@@ -1,9 +1,9 @@
 """Deterministic mechanism invariant tests on VirtualClock (architecture §6.3)."""
 from __future__ import annotations
 
-from m_agent.contracts import SignalKind
-from m_agent.core import P_MIN, UnconsciousContainer, ValveParams, VirtualClock, kappa_at, presence, urgency
-from m_agent.subsystems import (
+from msub.contracts import SignalKind
+from msub.core import P_MIN, UnconsciousContainer, ValveParams, VirtualClock, kappa_at, presence, urgency
+from msub.subsystems import (
     ActionSubsystem,
     BaseSubsystem,
     ConsciousnessSubsystem,
@@ -484,7 +484,7 @@ def test_consciousness_interrupt_baton_and_rebound() -> None:
 
 
 def test_persona_injection_preserves_protocol_and_zero_theta_inflation() -> None:
-    from m_agent.subsystems.consciousness import SYSTEM_PROMPT, build_system_prompt
+    from msub.subsystems.consciousness import SYSTEM_PROMPT, build_system_prompt
 
     assert build_system_prompt(None) == SYSTEM_PROMPT
     assert build_system_prompt("   ") == SYSTEM_PROMPT

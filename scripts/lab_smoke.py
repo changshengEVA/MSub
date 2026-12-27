@@ -1,4 +1,4 @@
-"""In-process end-to-end smoke test for the M-Agent v1 local lab HTTP + SSE server."""
+"""In-process end-to-end smoke test for the MSub local lab HTTP + SSE server."""
 from __future__ import annotations
 
 import asyncio
@@ -11,8 +11,8 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from m_agent.adapters import LabConfig  # noqa: E402
-from m_agent.lab import LabServer, LabSession  # noqa: E402
+from msub.adapters import LabConfig  # noqa: E402
+from msub.lab import LabServer, LabSession  # noqa: E402
 
 
 async def _http_get(port: int, path: str) -> tuple[int, bytes]:
@@ -69,13 +69,15 @@ async def _main() -> int:
     try:
         # 1. GET / returns HTML
         status, html = await _http_get(port, "/")
-        assert status == 200 and b"M-Agent v1" in html, f"unexpected GET / status={status}"
+        assert status == 200 and b"MSub" in html, f"unexpected GET / status={status}"
 
-        # 1b. GET /editor and /static/track-model.js
+        # 1b. GET /editor, /static/track-model.js, and /favicon.ico
         ed_status, ed_html = await _http_get(port, "/editor")
         assert ed_status == 200 and "轨道编辑器".encode("utf-8") in ed_html, f"unexpected GET /editor status={ed_status}"
         tm_status, tm_js = await _http_get(port, "/static/track-model.js")
-        assert tm_status == 200 and b"MAgentTrackModel" in tm_js, f"unexpected GET /static/track-model.js status={tm_status}"
+        assert tm_status == 200 and b"MSubTrackModel" in tm_js, f"unexpected GET /static/track-model.js status={tm_status}"
+        fav_status, fav_svg = await _http_get(port, "/favicon.ico")
+        assert fav_status == 200 and b"<svg" in fav_svg, f"unexpected GET /favicon.ico status={fav_status}"
 
         # 1c. Track library CRUD + load_track with ref/close
         save_status, save_res = await _http_post_json(

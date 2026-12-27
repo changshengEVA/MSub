@@ -4,7 +4,7 @@ const assert = require("assert");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const mirrorCode = fs.readFileSync(
-  path.join(ROOT, "src", "m_agent", "lab", "static", "trace-mirror.js"),
+  path.join(ROOT, "src", "msub", "lab", "static", "trace-mirror.js"),
   "utf8"
 );
 eval(mirrorCode);
@@ -12,7 +12,7 @@ eval(mirrorCode);
 const fixturePath = path.join(ROOT, "tests", "fixtures", "mirror_fixture.json");
 const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
 
-const mirror = globalThis.MAgentMirror.createMirror({ startMs: fixture.start_ms });
+const mirror = globalThis.MSubMirror.createMirror({ startMs: fixture.start_ms });
 for (const rec of fixture.records) {
   mirror.ingest(rec);
 }

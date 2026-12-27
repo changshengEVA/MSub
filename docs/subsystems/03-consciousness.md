@@ -6,7 +6,7 @@
 
 ## 2. 产出的信号
 
-参数定义见 [stream_engine.py](../../src/m_agent/subsystems/consciousness/stream_engine.py#L127-L153)：
+参数定义见 [stream_engine.py](../../src/msub/subsystems/consciousness/stream_engine.py#L127-L153)：
 
 | `kind` | `p0` | `u0` | `τP` | `τR` | `κ` | `payload` 字段 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -25,16 +25,16 @@
     - 蓄力期内若高优外部广播（如 `PolicySubsystem` 的 `u0=0.90` 或主人插话 `u0=0.85`）刺穿 `Θ(t)`：立即撤回待发 `VOLITION`（置 `kappa=0.0`、`withdrawn=True` 并在工作记忆标为 `[话到嘴边已撤回]`），把撤回提示带入新一轮思考由意识流自主决定保持沉默或重拟发言。低优噪音（`u0=0.58`）在正常思考+发言蓄力期内被 `Θ(t)` 天然挡在门外。
   - **未闭合思考回弹**：自身信号中仅 `SignalKind.THOUGHT` 且 `kappa > 0 and fired_count >= 2` 时才触发接力棒回弹；所有 `VOLITION` 与已闭合 `THOUGHT` 绝不触发自激循环。
 - **打断续写 `on_interrupt_broadcast`**（仅当 `is_streaming == True` 时由容器路由）：先清理任何残留潜伏句柄、记录 `WorkingMemoryBuffer`、处理自身 `VOLITION` 两次越线与外部高优撤回，再取消旧生成协程、异步 `aclose()` 旧生成器、记录 `STREAM_INTERRUPTED`（含保留的原始文本前缀），以 `interrupted_prefix` 立即调用后端续写（句中续写不再额外停顿 `250 ms`）。
-- **双层现实底座与视野裁剪 `ContextPruner`**（[context_pruner.py](../../src/m_agent/subsystems/consciousness/context_pruner.py)）：
+- **双层现实底座与视野裁剪 `ContextPruner`**（[context_pruner.py](../../src/msub/subsystems/consciousness/context_pruner.py)）：
   - **双层 System Prompt**（不进 Stage、不抬高 `Θ(t)`）：先由网关汇总生成 `【客观现实与感官底座】`（在线/缺失感官模态限制、Bot 自身账号/昵称标识）与 `【当前在线外显通道】`（标注 `[1对1专属私聊]` 或 `[多人公开群聊]` 拓扑）；再追加可塑的 `【主体人格与表达底色】`（`persona.md`）。无外设/无人格时 `build_system_prompt(None)` 原样返回 `SYSTEM_PROMPT`。
   - **短步 `<thought>` 引导**：提示每次 `<thought>` 尽量简短聚焦 1～2 句、每次只推进一小步思考，便于内部联想与行为准则随时介入。
   - **结构化源监控渲染**：当 `SENSORY_ONSET` 含 `sender_name` / `sender_role` / `channel_scope` 元信息时，将通道、发言者（如 `思妹饭(主人)`、`[某昵称](群成员)`）与正文隔离展示，杜绝群友恶意昵称伪装系统公告。
   - **自身近期 `VOLITION` 状态区分**：区分 `[拟发往 ...（待发）]`、`[话到嘴边已撤回，未发往 ...]`、`[发往 ... 受阻未送达]` 与 `[已提交发往 ...]`；工具调用仍标 `[已调用工具 xxx]`。
   - **基于 `P(t)` 的舞台视野**：`Stage` 与仍在场念头仍严格按 `P(t) > P_MIN` 裁剪，排除当前 `Focus` 与内部 `signal_id`。
-- **私有短时工作记忆窗 `WorkingMemoryBuffer`**（[working_memory.py](../../src/m_agent/subsystems/consciousness/working_memory.py)）：
+- **私有短时工作记忆窗 `WorkingMemoryBuffer`**（[working_memory.py](../../src/msub/subsystems/consciousness/working_memory.py)）：
   - 与 `P(t)` 彻底解耦：纯内部私有滑动缓冲（默认 `window_ms=10min`、`max_items=24`、`per_channel_min=4`），基于 `ctx.now_ms()` 记录外部感知、待发/已提交/撤回的 `VOLITION`、发送受阻副本、准则提醒与未决挂念 `THOUGHT`（不堆积纯闭合内部碎念），**不发射信号、不计入 `∑P`、不抬高 `Θ(t)`**。
   - 支持同通道连续低信息占位符（如 `[动画表情]` / `[图片]`）自动折叠为计数项、分通道保底配额防群刷屏挤掉私聊、相对时间标注（如 `2分钟前`），并与当前 `Focus` / `Stage` / 仍在场自身念头去重。
-- **标签解析 `ClauseParser`**（[clause_parser.py](../../src/m_agent/subsystems/consciousness/clause_parser.py)）：解析 `<thought>` 与 `<volition>` 及属性 `open="1|true|yes"`、`tool="..."`、`channel="..."`、`emotion="..."`；标签外的纯文本在句末标点（`。！？!?\n`）或 `flush()` 时退化为 `thought`。
+- **标签解析 `ClauseParser`**（[clause_parser.py](../../src/msub/subsystems/consciousness/clause_parser.py)）：解析 `<thought>` 与 `<volition>` 及属性 `open="1|true|yes"`、`tool="..."`、`channel="..."`、`emotion="..."`；标签外的纯文本在句末标点（`。！？!?\n`）或 `flush()` 时退化为 `thought`。
 - **延迟单话头接力棒**：同一生成链路或回弹时，仅在产出下一句新子句进入 `_handle_clause` 的瞬间，将局部 `baton_env.kappa` 置为 `0.0`。
 
 ## 4. 运转流程
@@ -68,14 +68,14 @@
 
 ## 8. v1 已知局限与待实验问题
 
-- **`TemplateBackend` 是占位模板**：[backends.py](../../src/m_agent/subsystems/consciousness/backends.py#L26-L52) 不调用真实 LLM；真实行为需用 `--backend llm` 接 `OpenAIStreamBackend` 实验观察。
-- **单次生成有 6 句工程上限**：`max_clauses_per_generation=6`（[stream_engine.py](../../src/m_agent/subsystems/consciousness/stream_engine.py#L23-L30)），这是防失控的工程截断，**不是理论规则**。
+- **`TemplateBackend` 是占位模板**：[backends.py](../../src/msub/subsystems/consciousness/backends.py#L26-L52) 不调用真实 LLM；真实行为需用 `--backend llm` 接 `OpenAIStreamBackend` 实验观察。
+- **单次生成有 6 句工程上限**：`max_clauses_per_generation=6`（[stream_engine.py](../../src/msub/subsystems/consciousness/stream_engine.py#L23-L30)），这是防失控的工程截断，**不是理论规则**。
 - **意识流不能自己创建新的 `EPISODIC_INTENTION`**：v1 中临时意图只能由实验者或轨道注入；“意图从何处自发产生”是待实验讨论的下一步问题。
 - **忽略自身已闭合信号**：这是当前的防空转工程约束（对应灰盒 3），未来需用真实 LLM 实验检验是否过度压制了连贯自省。
 
 ## 9. 代码索引
 
-- 源码：[stream_engine.py](../../src/m_agent/subsystems/consciousness/stream_engine.py) · [clause_parser.py](../../src/m_agent/subsystems/consciousness/clause_parser.py) · [context_pruner.py](../../src/m_agent/subsystems/consciousness/context_pruner.py) · [backends.py](../../src/m_agent/subsystems/consciousness/backends.py)
-- 真实 LLM 适配器：[llm_stream.py](../../src/m_agent/adapters/llm_stream.py)
+- 源码：[stream_engine.py](../../src/msub/subsystems/consciousness/stream_engine.py) · [clause_parser.py](../../src/msub/subsystems/consciousness/clause_parser.py) · [context_pruner.py](../../src/msub/subsystems/consciousness/context_pruner.py) · [backends.py](../../src/msub/subsystems/consciousness/backends.py)
+- 真实 LLM 适配器：[llm_stream.py](../../src/msub/adapters/llm_stream.py)
 - 测试：[test_invariants.py](../../tests/test_invariants.py)（不变量 6 与中断/接力棒测试）
 

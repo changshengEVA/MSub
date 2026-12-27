@@ -7,11 +7,11 @@ import math
 from pathlib import Path
 import zoneinfo
 
-from m_agent.adapters import ClockTool, LabConfig, format_clock_reading
-from m_agent.contracts import SignalKind
-from m_agent.core import UnconsciousContainer, VirtualClock
-from m_agent.lab import LabSession
-from m_agent.subsystems import (
+from msub.adapters import ClockTool, LabConfig, format_clock_reading
+from msub.contracts import SignalKind
+from msub.core import UnconsciousContainer, VirtualClock
+from msub.lab import LabSession
+from msub.subsystems import (
     ActionSubsystem,
     ConsciousnessSubsystem,
     EmbeddingMemoryStore,
@@ -21,7 +21,7 @@ from m_agent.subsystems import (
     SensorySubsystem,
     SqliteMarkdownArchiveStore,
 )
-from m_agent.subsystems.consciousness.clause_parser import ClauseParser
+from msub.subsystems.consciousness.clause_parser import ClauseParser
 
 
 class _ScriptedBackend:

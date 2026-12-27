@@ -7,10 +7,10 @@ import sqlite3
 
 import pytest
 
-from m_agent.__main__ import main as cli_main
-from m_agent.adapters import GmailToolSuite, LabConfig
-from m_agent.lab import LabSession
-from m_agent.profiles import (
+from msub.__main__ import main as cli_main
+from msub.adapters import GmailToolSuite, LabConfig
+from msub.lab import LabSession
+from msub.profiles import (
     DEFAULT_CHAT_ENV,
     DEFAULT_LAB_ENV,
     LEGACY_ENV,
@@ -246,24 +246,28 @@ def test_persona_lifecycle_clone_reset_fallback_session_and_cli(
 def test_layered_profile_dotenv_precedence_and_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from m_agent.adapters import LabConfig, load_env_values
+    from msub.adapters import LabConfig, load_env_values
 
-    monkeypatch.delenv("M_AGENT_LLM_MODEL", raising=False)
-    monkeypatch.delenv("M_AGENT_QQ_WS_URL", raising=False)
-    monkeypatch.delenv("M_AGENT_QQ_TOKEN", raising=False)
-    monkeypatch.delenv("M_AGENT_QQ_PRIMARY_USER", raising=False)
-    monkeypatch.delenv("M_AGENT_QQ_ALLOWED_USERS", raising=False)
-    monkeypatch.delenv("M_AGENT_QQ_ALLOWED_GROUPS", raising=False)
+    for pfx in ("MSUB_", "M_AGENT_"):
+        for suffix in (
+            "LLM_MODEL",
+            "QQ_WS_URL",
+            "QQ_TOKEN",
+            "QQ_PRIMARY_USER",
+            "QQ_ALLOWED_USERS",
+            "QQ_ALLOWED_GROUPS",
+        ):
+            monkeypatch.delenv(pfx + suffix, raising=False)
 
     root_env = tmp_path / ".env"
     root_env.write_text(
-        "M_AGENT_LLM_BASE_URL=https://api.example.com/v1\n"
-        "M_AGENT_LLM_MODEL=base-model\n"
-        "M_AGENT_LLM_API_KEY=sk-base\n"
-        "M_AGENT_QQ_WS_URL=ws://127.0.0.1:3001\n"
-        "M_AGENT_QQ_TOKEN=base-tok\n"
-        "M_AGENT_QQ_PRIMARY_USER=10001\n"
-        "M_AGENT_QQ_ALLOWED_GROUPS=90001, 90002\n",
+        "MSUB_LLM_BASE_URL=https://api.example.com/v1\n"
+        "MSUB_LLM_MODEL=base-model\n"
+        "MSUB_LLM_API_KEY=sk-base\n"
+        "MSUB_QQ_WS_URL=ws://127.0.0.1:3001\n"
+        "MSUB_QQ_TOKEN=base-tok\n"
+        "MSUB_QQ_PRIMARY_USER=10001\n"
+        "MSUB_QQ_ALLOWED_GROUPS=90001, 90002\n",
         encoding="utf-8",
     )
 
@@ -275,8 +279,8 @@ def test_layered_profile_dotenv_precedence_and_lifecycle(
 
     # Blank placeholder entries in profile .env must NOT wipe non-empty root .env values.
     values_blank = load_env_values(root_env, profile_dir=pm.env_dir("main"))
-    assert values_blank["M_AGENT_LLM_MODEL"] == "base-model"
-    assert values_blank["M_AGENT_QQ_PRIMARY_USER"] == "10001"
+    assert values_blank["MSUB_LLM_MODEL"] == "base-model"
+    assert values_blank["MSUB_QQ_PRIMARY_USER"] == "10001"
 
     cfg_inherit = LabConfig.load(root_env, profile_dir=pm.env_dir("main"))
     assert cfg_inherit.llm is not None and cfg_inherit.llm.model == "base-model"
@@ -286,10 +290,10 @@ def test_layered_profile_dotenv_precedence_and_lifecycle(
 
     # Non-empty profile .env entries override root .env.
     main_dotenv.write_text(
-        "M_AGENT_LLM_MODEL=main-model\n"
-        "M_AGENT_QQ_PRIMARY_USER=20002\n"
-        "M_AGENT_QQ_ALLOWED_USERS=30003\n"
-        "M_AGENT_QQ_TOKEN=\n",
+        "MSUB_LLM_MODEL=main-model\n"
+        "MSUB_QQ_PRIMARY_USER=20002\n"
+        "MSUB_QQ_ALLOWED_USERS=30003\n"
+        "MSUB_QQ_TOKEN=\n",
         encoding="utf-8",
     )
     assert pm.get_env_info("main").has_dotenv is True
@@ -300,7 +304,7 @@ def test_layered_profile_dotenv_precedence_and_lifecycle(
     assert cfg_over.qq.allowed_users == ("20002", "30003")
 
     # os.environ takes highest precedence.
-    monkeypatch.setenv("M_AGENT_LLM_MODEL", "env-model")
+    monkeypatch.setenv("MSUB_LLM_MODEL", "env-model")
     cfg_env = LabConfig.load(root_env, profile_dir=pm.env_dir("main"))
     assert cfg_env.llm is not None and cfg_env.llm.model == "env-model"
 
@@ -321,8 +325,8 @@ def test_single_brain_profile_lock_prevents_split_brain_and_releases_on_switch_a
     tmp_path: Path,
 ) -> None:
     import asyncio
-    from m_agent.lab import LabServer
-    from m_agent.profiles import (
+    from msub.lab import LabServer
+    from msub.profiles import (
         BRAIN_INFO_FILENAME,
         ProfileInUseError,
         discover_running_brain,

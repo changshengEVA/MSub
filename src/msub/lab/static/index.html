@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MSub 实验台 · Cognitive Observatory</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/obs.css" />
+  <style>
+    .stage-faded {
+      opacity: 0.44;
+      text-decoration: line-through;
+      transition: opacity 0.25s ease;
+    }
+    .log-future {
+      opacity: 0.36;
+    }
+    .log-active {
+      outline: 1.5px solid var(--primary);
+      outline-offset: -1px;
+      background-color: rgba(56, 189, 248, 0.11);
+    }
+    html.light .log-active {
+      background-color: rgba(2, 132, 199, 0.10);
+    }
+    #stage-wrap {
+      height: 410px;
+    }
+    #bar-wrap {
+      height: 235px;
+    }
+    #inspector-body {
+      height: 320px;
+    }
+    #lab-aside.inspector-expanded #inspector-body {
+      height: 520px;
+    }
+    #timeline-wrap {
+      height: 178px;
+    }
+    #stage-canvas,
+    #barchart-canvas,
+    #timeline-canvas {
+      position: absolute;
+      inset: 0;
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #mind-scroll {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    #mind-scroll,
+    #tab-panel-focus,
+    #tab-panel-pool,
+    #tab-panel-env {
+      overscroll-behavior-y: contain;
+    }
+    @media (min-width: 768px) {
+      #lab-main {
+        height: clamp(540px, calc(100vh - 270px), 780px);
+        grid-template-rows: minmax(0, 1fr);
+      }
+      #stage-card,
+      #lab-aside {
+        height: 100%;
+        min-height: 0;
+        max-height: 100%;
+      }
+      #stage-wrap {
+        height: auto;
+        flex: 1 1 0%;
+        min-height: 0;
+      }
+      #bar-wrap {
+        height: clamp(216px, calc(28vh - 36px), 270px);
+      }
+      #inspector-card,
+      #lab-aside.inspector-expanded #inspector-card {
+        flex: 1 1 0%;
+        min-height: 0;
+      }
+      #inspector-body,
+      #lab-aside.inspector-expanded #inspector-body {
+        height: auto;
+        flex: 1 1 0%;
+        min-height: 0;
+      }
+      #timeline-wrap {
+        height: clamp(162px, 19vh, 210px);
+      }
+    }
+    #timeline-canvas {
+      touch-action: none;
+      cursor: crosshair;
+    }
+    #barchart-canvas {
+      cursor: default;
+    }
+  </style>
+</head>
+<body class="antialiased m-0 p-2.5 sm:p-3">
+  <div class="max-w-[1600px] mx-auto space-y-2.5 min-w-0">
+
+    <!-- 顶栏：精密观测台仪器条 -->
+    <header class="obs-header space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <div class="obs-brand">
+            <img src="/static/favicon.svg" alt="" class="obs-logo-icon" />
+            <h1 class="text-base font-semibold tracking-tight text-[var(--foreground)] whitespace-nowrap">
+              MSub 实验台
+            </h1>
+          </div>
+          <span id="profile-badge" class="hidden inline-flex items-center px-2 py-0.5 rounded-full text-xs font-mono border border-[var(--border)] text-[var(--code-foreground)] bg-[var(--content)]"></span>
+          <span id="conn-badge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border border-[var(--border)] text-[var(--muted-foreground)] bg-[var(--content)]">
+            连接中…
+          </span>
+          <span id="mode-badge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border border-[var(--success)] text-[var(--success)] bg-[var(--content)]">
+            ● 实时
+          </span>
+          <div class="obs-clock-bezel">
+            <span id="sim-clock" class="font-mono text-sm font-semibold tabular-nums text-[var(--foreground)]">
+              Day 1 21:40:00
+            </span>
+            <span id="physio-badge" class="physio-pill" data-state="active">
+              <span class="physio-dot"></span>
+              <span id="physio-text">STAGE ACTIVE</span>
+            </span>
+          </div>
+          <span id="lag-readout" class="hidden text-xs font-mono tabular-nums text-[var(--warning)]"></span>
+          <button id="btn-live-top" class="hidden obs-btn obs-btn-primary">
+            回到实时
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+          <div id="speed-group" class="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--background)] p-0.5">
+            <button data-speed="0" class="speed-btn px-2 py-1 rounded-md text-xs transition-colors" title="暂停（空格）">⏸</button>
+            <button data-speed="1" class="speed-btn px-2 py-1 rounded-md text-xs transition-colors">1×</button>
+            <button data-speed="10" class="speed-btn px-2 py-1 rounded-md text-xs transition-colors">10×</button>
+            <button data-speed="60" class="speed-btn px-2 py-1 rounded-md text-xs transition-colors">60×</button>
+            <button data-speed="600" class="speed-btn px-2 py-1 rounded-md text-xs transition-colors">600×</button>
+            <button data-speed="3600" class="speed-btn px-2 py-1 rounded-md text-xs transition-colors">3600×</button>
+          </div>
+          <button id="btn-jump" class="obs-btn obs-btn-primary" title="立即快进到下一越线唤醒点">
+            ⏭ 下一越线
+          </button>
+          <button id="btn-demo-header" class="obs-btn obs-btn-outline" title="加载问路打断演示轨道">
+            ▶ 演示
+          </button>
+          <button id="btn-cinema-toggle" type="button" class="obs-btn obs-btn-cinema" title="切换纯净录屏模式（快捷键 C）">
+            🎬 纯净
+          </button>
+          <button id="btn-open-editor-header" class="obs-btn cinema-hide">
+            ✎ 轨道
+          </button>
+          <button id="btn-params-toggle" class="obs-btn cinema-hide">
+            参数 ▾
+          </button>
+          <button id="btn-reset" class="obs-btn cinema-hide">
+            重置
+          </button>
+          <button id="btn-theme-toggle" class="obs-btn cinema-hide" title="切换深浅主题">
+            ☀/☾
+          </button>
+          <button id="btn-help-toggle" type="button" class="obs-btn cinema-hide" title="说明与快捷键">
+            ?
+          </button>
+        </div>
+      </div>
+
+      <!-- 紧凑遥测读数带 -->
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="obs-telemetry tabular-nums">
+            <span><span class="math-sym text-[var(--code-foreground)]">Θ</span> <strong id="theta-readout" class="font-mono">0.120</strong></span>
+            <span><code class="text-[var(--code-foreground)]">t_cross</code> <strong id="tcross-readout" class="font-mono">—</strong></span>
+            <span>广播 <strong id="bcast-count" class="font-mono">0</strong></span>
+          </div>
+          <span id="shells-badge" class="shells-pill">单机模式</span>
+        </div>
+        <div id="status-banner" class="hidden px-2.5 py-0.5 rounded-md border border-[var(--warning)] text-[var(--warning)] bg-[var(--content)] text-xs font-medium"></div>
+      </div>
+
+      <!-- 折叠参数栏 -->
+      <div id="params-panel" class="hidden border-t border-[var(--border)] pt-2">
+        <div class="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+          <label class="flex items-center gap-2 min-w-[215px]">
+            <span class="text-[var(--muted-foreground)] whitespace-nowrap">底噪 <span class="math-sym text-[var(--code-foreground)]">U</span><code class="text-[var(--code-foreground)]">_floor</code></span>
+            <input id="slider-ufloor" type="range" min="0.05" max="0.30" step="0.01" value="0.12" class="accent-[var(--primary)] w-28" />
+            <span id="val-ufloor" class="font-mono tabular-nums text-[var(--foreground)] w-10 text-right">0.12</span>
+          </label>
+          <label class="flex items-center gap-2 min-w-[215px]">
+            <span class="text-[var(--muted-foreground)] whitespace-nowrap">侧向抑制 <span class="math-sym text-[var(--code-foreground)]">β</span></span>
+            <input id="slider-beta" type="range" min="0.00" max="0.50" step="0.01" value="0.20" class="accent-[var(--primary)] w-28" />
+            <span id="val-beta" class="font-mono tabular-nums text-[var(--foreground)] w-10 text-right">0.20</span>
+          </label>
+          <span class="text-[var(--muted-foreground)]">
+            参数修改实时写入内核并追加 <code class="text-[var(--code-foreground)]">PARAMS_CHANGED</code>，不篡改过往历史。
+          </span>
+        </div>
+      </div>
+
+      <!-- 折叠帮助与后端信息栏 -->
+      <div id="help-panel" class="hidden border-t border-[var(--border)] pt-1.5 text-xs text-[var(--muted-foreground)]">
+        <p id="disclaimer-line">
+          动力学由 Python 内核实时计算并经 trace 镜像回放（误差 ≤ 2.22e-16）；意识流后端：<strong id="lbl-backend" class="text-[var(--foreground)]">加载中…</strong>；记忆后端：<strong id="lbl-memory" class="text-[var(--foreground)]">加载中…</strong>。快捷键：<code class="text-[var(--code-foreground)]">←/→</code> 上/下一广播 · <code class="text-[var(--code-foreground)]">空格</code> 播放/暂停 · <code class="text-[var(--code-foreground)]">L</code> 回到实时 · <code class="text-[var(--code-foreground)]">C</code> 纯净录屏模式
+        </p>
+      </div>
+    </header>
+
+    <!-- 主体：左极坐标舞台 + 右信息栏（柱状图 + 标签页小窗） -->
+    <main id="lab-main" class="grid grid-cols-1 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-3 items-stretch min-w-0">
+
+      <!-- 左侧：2D 极坐标无意识舞台 Canvas -->
+      <section id="stage-card" class="obs-panel overflow-hidden min-w-0 min-h-0 flex flex-col">
+        <div class="obs-panel-head flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs shrink-0">
+          <span class="font-semibold text-[var(--foreground)]">极坐标认知舞台 · 中心点火核与广播波纹</span>
+          <span id="stage-subtitle" class="font-mono text-[var(--muted-foreground)] tabular-nums">在场 0 · 外圈 U=0 → 中心 U=1</span>
+        </div>
+        <div id="stage-wrap" class="relative w-full overflow-hidden">
+          <canvas id="stage-canvas" class="absolute inset-0 block w-full h-full"></canvas>
+        </div>
+      </section>
+
+      <!-- 右侧栏：动态柱状图 + 标签页小窗 -->
+      <aside id="lab-aside" class="flex flex-col gap-3 min-w-0 min-h-0 overflow-hidden">
+
+        <!-- 卡片 1：动态子系统柱状图与 30s 曲线 -->
+        <section id="bar-card" class="obs-panel overflow-hidden min-w-0 shrink-0 flex flex-col">
+          <div class="obs-panel-head flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs shrink-0">
+            <h2 class="text-xs font-semibold text-[var(--foreground)]">实时张力 <span class="math-sym">U</span> / 在场 <span class="math-sym">P</span> · 门槛 <span class="math-sym">Θ</span></h2>
+            <span class="text-[var(--muted-foreground)] whitespace-nowrap">实心=<span class="math-sym">U</span> &nbsp;淡柱=<span class="math-sym">P</span> &nbsp;虚线=<span class="math-sym">Θ</span></span>
+          </div>
+          <div id="bar-wrap" class="relative w-full overflow-hidden">
+            <canvas id="barchart-canvas" class="absolute inset-0 block w-full h-full"></canvas>
+            <div id="bar-tooltip" class="hidden pointer-events-none absolute top-2 left-2 z-10 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs text-[var(--foreground)] shadow-sm max-w-[280px]"></div>
+          </div>
+        </section>
+
+        <!-- 卡片 2：紧凑标签页小窗 -->
+        <section id="inspector-card" class="obs-panel overflow-hidden min-w-0 min-h-0 flex flex-col">
+          <div role="tablist" class="obs-panel-head flex items-center gap-1 px-2 py-1.5 overflow-x-auto whitespace-nowrap text-xs scroll-thin shrink-0">
+            <button role="tab" data-tab="focus" class="tab-btn px-2.5 py-1 rounded-md text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors">
+              焦点快照
+            </button>
+            <button role="tab" data-tab="logs" class="tab-btn px-2.5 py-1 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] transition-colors inline-flex items-center gap-1">
+              <span>心智长卷</span>
+              <span id="tab-badge-logs" class="font-mono text-xs px-1.5 rounded-full bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] leading-tight">0</span>
+            </button>
+            <button role="tab" data-tab="pool" class="tab-btn px-2.5 py-1 rounded-md text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors inline-flex items-center gap-1">
+              <span>挂念·暗流</span>
+              <span id="tab-badge-pool" class="font-mono text-xs px-1.5 rounded-full bg-[var(--content)] text-[var(--muted-foreground)] border border-[var(--border)] leading-tight">0</span>
+            </button>
+            <button role="tab" data-tab="env" class="tab-btn px-2.5 py-1 rounded-md text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors">
+              环境轨道
+            </button>
+            <button id="btn-expand-inspector" type="button" class="ml-auto px-2 py-1 rounded-md text-xs border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors shrink-0" title="收起上方柱状图以扩大观察窗">
+              ⤢ 展开
+            </button>
+          </div>
+
+          <div id="inspector-body" class="overflow-hidden relative min-w-0">
+
+            <!-- Tab 1：焦点快照 -->
+            <div id="tab-panel-focus" class="hidden absolute inset-0 overflow-y-auto scroll-thin p-3 space-y-2 text-xs min-w-0">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">焦点与舞台快照</span>
+                <span id="snapshot-age" class="font-mono text-xs tabular-nums text-[var(--muted-foreground)]">—</span>
+              </div>
+              <div id="focus-card" class="text-xs text-[var(--muted-foreground)] space-y-1.5">尚无广播</div>
+            </div>
+
+            <!-- Tab 2：心智长卷 -->
+            <div id="tab-panel-logs" class="absolute inset-0 min-h-0 overflow-hidden flex flex-col min-w-0">
+              <div class="flex items-center justify-between px-3 py-1.5 border-b border-[var(--border)] text-xs shrink-0">
+                <span class="text-[var(--muted-foreground)]">点击条目定位该时刻快照</span>
+                <div class="flex items-center gap-2">
+                  <span id="autoscroll-hint" class="text-[var(--muted-foreground)]">自动滚动</span>
+                  <button id="btn-scroll-bottom" class="hidden px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">
+                    回到底部
+                  </button>
+                </div>
+              </div>
+              <div id="mind-scroll" class="relative flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-thin p-2.5 space-y-1.5 text-xs min-w-0"></div>
+            </div>
+
+            <!-- Tab 3：挂念池 · 暗流 -->
+            <div id="tab-panel-pool" class="hidden absolute inset-0 overflow-y-auto scroll-thin p-3 space-y-2.5 text-xs min-w-0">
+              <div>
+                <div class="flex items-center justify-between mb-1.5">
+                  <span class="font-semibold text-[var(--foreground)]">挂念池（临时意图 · 行为准则 · 长期倾向）</span>
+                  <span class="text-xs text-[var(--muted-foreground)]">进度 = U / Θ</span>
+                </div>
+                <div id="pool-list" class="space-y-1.5 text-xs"></div>
+              </div>
+              <div class="border-t border-[var(--border)] pt-2">
+                <div class="flex items-center justify-between mb-1">
+                  <span class="text-xs font-semibold text-[var(--foreground)]">暗流（0.5Θ &lt; U ≤ Θ）</span>
+                  <span id="under-count" class="font-mono text-xs text-[var(--muted-foreground)]">0</span>
+                </div>
+                <div id="undercurrent-list" class="space-y-1 text-xs"></div>
+              </div>
+            </div>
+
+            <!-- Tab 4：环境轨道 -->
+            <div id="tab-panel-env" class="hidden absolute inset-0 overflow-y-auto scroll-thin p-3 space-y-2 text-xs min-w-0">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[var(--muted-foreground)]">轨道只注入外部事件，主体反应由 Python 内核实时计算</span>
+                <div class="flex items-center gap-1.5">
+                  <button id="btn-open-editor-env" class="px-2 py-1 rounded-md border border-[var(--primary)] text-[var(--primary)] bg-[var(--content)] hover:opacity-85 whitespace-nowrap">
+                    ✎ 轨道编辑器
+                  </button>
+                  <button id="btn-refresh-tracks" class="px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] hover:opacity-85 whitespace-nowrap">
+                    刷新库
+                  </button>
+                  <a href="/api/trace.jsonl" download="trace.jsonl" class="px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] hover:opacity-85 whitespace-nowrap">
+                    导出 trace.jsonl
+                  </a>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5" id="builtin-tracks-bar">
+                <button id="btn-demo" class="px-2.5 py-1 rounded-md text-xs font-medium bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 whitespace-nowrap">
+                  ▶ 演示：问路打断
+                </button>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5" id="user-tracks-bar"></div>
+
+              <div class="border border-[var(--border)] rounded-lg p-2 bg-[var(--content)] space-y-1.5">
+                <label class="flex items-center justify-between">
+                  <span class="font-medium text-[var(--foreground)]">① 对话轨道</span>
+                  <span class="inline-flex items-center gap-1 text-[var(--muted-foreground)]">
+                    启用 <input id="toggle-dialog" type="checkbox" checked class="accent-[var(--primary)]" />
+                  </span>
+                </label>
+                <div class="flex gap-1.5">
+                  <input id="input-dialog" type="text" placeholder="输入对话（含“？”会生成未闭合疑问）"
+                    class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+                  <button id="btn-send-dialog" class="px-3 py-1.5 rounded-md font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-85 whitespace-nowrap">
+                    发送
+                  </button>
+                </div>
+              </div>
+
+              <div class="border border-[var(--border)] rounded-lg p-2 bg-[var(--content)] space-y-1.5">
+                <label class="flex items-center justify-between">
+                  <span class="font-medium text-[var(--foreground)]">② 工作区轨道 / 临时意图</span>
+                  <span class="inline-flex items-center gap-1 text-[var(--muted-foreground)]">
+                    启用 <input id="toggle-work" type="checkbox" checked class="accent-[var(--primary)]" />
+                  </span>
+                </label>
+                <div class="flex gap-1.5">
+                  <input id="input-intent" type="text" placeholder="新增临时任务（如：整理会议纪要）"
+                    class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+                  <input id="input-intent-cue" type="text" placeholder="触发线索（可选）"
+                    class="w-[120px] min-w-0 px-2 py-1.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+                  <button id="btn-add-intent" class="px-2.5 py-1.5 rounded-md font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-85 whitespace-nowrap">
+                    添加
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <button id="btn-inject-error" class="px-2.5 py-1 rounded-md font-medium border border-[var(--error)] text-[var(--error)] hover:opacity-85">
+                    注入报错事件
+                  </button>
+                  <label class="inline-flex items-center gap-1.5 text-[var(--muted-foreground)]">
+                    ③ 外部随机事件（07–23 时）
+                    <input id="toggle-env" type="checkbox" checked class="accent-[var(--primary)]" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="border border-[var(--border)] rounded-lg p-2 bg-[var(--content)] space-y-1.5">
+                <div class="font-medium text-[var(--foreground)]">④ 注入长期关切 / 行为准则 / 记忆种子</div>
+                <div class="flex gap-1.5">
+                  <input id="input-drive" type="text" placeholder="长期关切（如：准备下月答辩）"
+                    class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+                  <button id="btn-add-drive" class="px-2.5 py-1.5 rounded-md font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-85 whitespace-nowrap">
+                    添加关切
+                  </button>
+                </div>
+                <div class="flex gap-1.5">
+                  <input id="input-policy" type="text" placeholder="行为准则（如：不要在群里发言）"
+                    class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+                  <select id="input-policy-scope" class="w-[88px] px-1.5 py-1.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)]">
+                    <option value="">通用</option>
+                    <option value="group">禁群聊</option>
+                    <option value="private">禁私聊</option>
+                  </select>
+                  <button id="btn-add-policy" class="px-2.5 py-1.5 rounded-md font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-85 whitespace-nowrap">
+                    添加准则
+                  </button>
+                </div>
+                <div class="flex gap-1.5">
+                  <input id="input-memory" type="text" placeholder="记忆种子（供检索联想）"
+                    class="flex-1 min-w-0 px-2.5 py-1.5 rounded-md text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+                  <button id="btn-add-memory" class="px-2.5 py-1.5 rounded-md font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-85 whitespace-nowrap">
+                    写入记忆
+                  </button>
+                </div>
+              </div>
+
+              <div class="border border-[var(--border)] rounded-lg p-2 bg-[var(--content)] space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <span class="font-medium text-[var(--foreground)]">⑤ 自定义轨道 JSON</span>
+                  <button id="btn-load-track" class="px-2.5 py-1 rounded-md font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] hover:opacity-85">
+                    加载轨道
+                  </button>
+                </div>
+                <textarea id="textarea-track" rows="3" placeholder='{"name":"实验轨道","events":[{"at":0,"type":"dialog","text":"你好"}]}'
+                  class="w-full px-2 py-1.5 rounded-md text-xs font-mono bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)]"></textarea>
+              </div>
+            </div>
+
+          </div>
+        </section>
+
+      </aside>
+    </main>
+
+    <!-- 底部：整宽连续时间轴面板 -->
+    <section class="obs-panel overflow-hidden min-w-0">
+      <div class="obs-panel-head flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button id="tl-prev-bcast" class="obs-btn">
+            ⏮ 上一广播
+          </button>
+          <button id="tl-play-toggle" class="obs-btn">
+            ⏸ 暂停
+          </button>
+          <button id="tl-next-bcast" class="obs-btn">
+            下一广播 ⏭
+          </button>
+          <button id="tl-go-live" class="obs-btn obs-btn-primary">
+            回到实时
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-[var(--muted-foreground)]">窗口</span>
+          <div id="tl-win-group" class="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--background)] p-0.5 overflow-x-auto">
+            <button data-win="30000" class="tl-win-btn px-2 py-0.5 rounded text-xs">30s</button>
+            <button data-win="120000" class="tl-win-btn px-2 py-0.5 rounded text-xs">2min</button>
+            <button data-win="600000" class="tl-win-btn px-2 py-0.5 rounded text-xs">10min</button>
+            <button data-win="3600000" class="tl-win-btn px-2 py-0.5 rounded text-xs">1h</button>
+            <button data-win="21600000" class="tl-win-btn px-2 py-0.5 rounded text-xs">6h</button>
+            <button data-win="all" class="tl-win-btn px-2 py-0.5 rounded text-xs">全程</button>
+          </div>
+          <label class="inline-flex items-center gap-1 text-[var(--muted-foreground)] whitespace-nowrap">
+            <input id="tl-show-p" type="checkbox" class="accent-[var(--primary)]" /> 显示 P
+          </label>
+        </div>
+      </div>
+      <div id="timeline-wrap" class="relative w-full overflow-hidden">
+        <canvas id="timeline-canvas" class="absolute inset-0 block w-full h-full"></canvas>
+        <div id="tl-tooltip" class="hidden pointer-events-none absolute top-2 left-2 z-10 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs text-[var(--foreground)] shadow-sm max-w-[320px]"></div>
+      </div>
+    </section>
+
+  </div>
+
+  <script src="/static/trace-mirror.js"></script>
+  <script src="/static/lab.js"></script>
+</body>
+</html>

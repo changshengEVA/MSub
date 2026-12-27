@@ -2,7 +2,7 @@
 
 ## 1. 定位与职责
 
-`PolicySubsystem`（[policy.py](../../src/m_agent/subsystems/policy.py)）是独立平权的第 9 个子系统，负责承载**行为准则约束**（如“主人要求不要在某个群里发言”）与**短期踩坑避障经验**（如“某群当前发送受阻，暂停继续发送”）。它平时彻底静默潜伏于台下，仅在意识流起念或对外发言 `VOLITION` 停留在刹车窗（`fired_count == 1`）时极速撞线拦截，守住 `INV-1 ~ INV-4`。
+`PolicySubsystem`（[policy.py](../../src/msub/subsystems/policy.py)）是独立平权的第 9 个子系统，负责承载**行为准则约束**（如“主人要求不要在某个群里发言”）与**短期踩坑避障经验**（如“某群当前发送受阻，暂停继续发送”）。它平时彻底静默潜伏于台下，仅在意识流起念或对外发言 `VOLITION` 停留在刹车窗（`fired_count == 1`）时极速撞线拦截，守住 `INV-1 ~ INV-4`。
 
 ## 2. 产出的信号与动力学参数
 
@@ -35,6 +35,6 @@
 
 ## 6. 代码索引
 
-- 源码：[policy.py](../../src/m_agent/subsystems/policy.py)
-- 接入点：[session.py](../../src/m_agent/lab/session.py) · [trace-mirror.js](../../src/m_agent/lab/static/trace-mirror.js) · [lab.js](../../src/m_agent/lab/static/lab.js)
+- 源码：[policy.py](../../src/msub/subsystems/policy.py)
+- 接入点：[session.py](../../src/msub/lab/session.py) · [trace-mirror.js](../../src/msub/lab/static/trace-mirror.js) · [lab.js](../../src/msub/lab/static/lab.js)
 - 测试：[test_architecture_evolution.py](../../tests/test_architecture_evolution.py)

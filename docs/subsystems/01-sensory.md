@@ -2,17 +2,17 @@
 
 ## 1. 定位与职责
 
-M-Agent v1 已将感官入口拆分为 **3 个独立注册的平权子系统**（容器总子系统数由 6 扩为 8），均通过 `SignalKind.SENSORY_ONSET` 进入舞台：
+MSub 已将感官入口拆分为 **3 个独立注册的平权子系统**（容器总子系统数由 6 扩为 8），均通过 `SignalKind.SENSORY_ONSET` 进入舞台：
 
-1. **`TextSensorySubsystem`**（[sensory_text.py](../../src/m_agent/subsystems/sensory_text.py)，默认 `name="sensory"`，`modality="text"`）：**当前主力激活**，承载所有文本交互（IM、桌面聊天、工具返回、系统受阻反馈等）。保留兼容别名 `SensorySubsystem = TextSensorySubsystem`（[sensory.py](../../src/m_agent/subsystems/sensory.py)）。
-2. **`VisualSensorySubsystem`**（[sensory_vision.py](../../src/m_agent/subsystems/sensory_vision.py)，默认 `name="sensory_vision"`，`modality="vision"`）：独立平权骨架，暂留极简桩实现，用于后续接入视觉变化边缘检测、图片/屏幕事件与 VLM 转译（静态不变背景不得持续发射高 `P` 信号）。
-3. **`AuditorySensorySubsystem`**（[sensory_audio.py](../../src/m_agent/subsystems/sensory_audio.py)，默认 `name="sensory_audio"`，`modality="audio"`）：独立平权骨架，暂留极简桩实现，用于后续接入 VAD 起音门控、流式 ASR 与副语言韵律特征。
+1. **`TextSensorySubsystem`**（[sensory_text.py](../../src/msub/subsystems/sensory_text.py)，默认 `name="sensory"`，`modality="text"`）：**当前主力激活**，承载所有文本交互（IM、桌面聊天、工具返回、系统受阻反馈等）。保留兼容别名 `SensorySubsystem = TextSensorySubsystem`（[sensory.py](../../src/msub/subsystems/sensory.py)）。
+2. **`VisualSensorySubsystem`**（[sensory_vision.py](../../src/msub/subsystems/sensory_vision.py)，默认 `name="sensory_vision"`，`modality="vision"`）：独立平权骨架，暂留极简桩实现，用于后续接入视觉变化边缘检测、图片/屏幕事件与 VLM 转译（静态不变背景不得持续发射高 `P` 信号）。
+3. **`AuditorySensorySubsystem`**（[sensory_audio.py](../../src/msub/subsystems/sensory_audio.py)，默认 `name="sensory_audio"`，`modality="audio"`）：独立平权骨架，暂留极简桩实现，用于后续接入 VAD 起音门控、流式 ASR 与副语言韵律特征。
 
 对应架构文档 [§4.2](../architecture/01-system-architecture.md#42-流式感官子系统sensorysubsystem) 与 [§5.1](../architecture/01-system-architecture.md#51-开源平权子系统接入契约)。
 
 ## 2. 产出的信号
 
-`TextSensorySubsystem` 默认值定义见 [sensory_text.py](../../src/m_agent/subsystems/sensory_text.py)：
+`TextSensorySubsystem` 默认值定义见 [sensory_text.py](../../src/msub/subsystems/sensory_text.py)：
 
 | `kind` | `channel` | `p0` | 默认 `u0` | 默认 `τP` | `τR` | `κ` | `payload` 字段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ M-Agent v1 已将感官入口拆分为 **3 个独立注册的平权子系统**�
 
 > **说明**：示例仅用于说明机制，不是系统必须达成的目标（INV-4，反补 Bug 式拟合）。
 
-单条 `dialog` 脉冲（`p0=0.90, u0=0.85, τP=6000ms`，无其他短时信号）按 [dynamics.py](../../src/m_agent/core/dynamics.py) 实算：
+单条 `dialog` 脉冲（`p0=0.90, u0=0.85, τP=6000ms`，无其他短时信号）按 [dynamics.py](../../src/msub/core/dynamics.py) 实算：
 
 | 时刻 `t` | `P(t)` | 若未放电的 `U(t)` | 自身抬高的门槛 `Θ(t)` |
 | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ M-Agent v1 已将感官入口拆分为 **3 个独立注册的平权子系统**�
 
 - **重传入（reafference）未接入**：v1 没有把主体自己说出的话重新作为 `SENSORY_ONSET` 回流舞台，目前只靠 `ActionSubsystem` 的 `EFFERENCE_COPY` 留痕；完整重传入与预期抵消留待 v2 `world_sync`。
 - **只有文本通道**：尚未接入语音 VAD、视觉帧或真实外部系统事件流；环境随机事件仅由实验台 `RandomEnvTrack` 在 07–23 时生成。
-- **物理模态与显著度混装（实验台预设向下泄漏）**：真实感官模态（听觉、视觉、系统事件）与信号紧迫度 `u0` 本质正交；当前在 [sensory.py](../../src/m_agent/subsystems/sensory.py) 内置 `dialog / work / env / other` 属于实验台演示场景预设，后续演进应按架构规范 [§5.1](../architecture/01-system-architecture.md#51-开源平权子系统接入契约) 拆分为各自独立的流式多模态传感器平权插件（如语音 VAD、视觉变化边缘检测），由各传感器根据物理变化幅度动态计算 `u0` 发射 `SENSORY_ONSET`，并配合 v2 `world_sync`（`PreValveCalibrator`）完成习惯化抵消与预期违背残差注入。
+- **物理模态与显著度混装（实验台预设向下泄漏）**：真实感官模态（听觉、视觉、系统事件）与信号紧迫度 `u0` 本质正交；当前在 [sensory.py](../../src/msub/subsystems/sensory.py) 内置 `dialog / work / env / other` 属于实验台演示场景预设，后续演进应按架构规范 [§5.1](../architecture/01-system-architecture.md#51-开源平权子系统接入契约) 拆分为各自独立的流式多模态传感器平权插件（如语音 VAD、视觉变化边缘检测），由各传感器根据物理变化幅度动态计算 `u0` 发射 `SENSORY_ONSET`，并配合 v2 `world_sync`（`PreValveCalibrator`）完成习惯化抵消与预期违背残差注入。
 - **迈向真实视听模态尚待解决的契约问题**：
   1. 下游模块（`ContextPruner`、`MemorySubsystem`、`IntentionSubsystem`）目前强耦合于纯文本 `payload["text"]`，后续需决定采用“台下转译文本”还是“原生多模态载荷上台”；
   2. 视觉持续静态场景需要与瞬态变化脉冲分离（仅对变化边缘激活 `stage_onset_ms`，静态背景不持续垫高 `Θ(t)`）；
@@ -91,6 +91,6 @@ M-Agent v1 已将感官入口拆分为 **3 个独立注册的平权子系统**�
 
 ## 9. 代码索引
 
-- 源码：[sensory.py](../../src/m_agent/subsystems/sensory.py) · 基类：[base.py](../../src/m_agent/subsystems/base.py)
+- 源码：[sensory.py](../../src/msub/subsystems/sensory.py) · 基类：[base.py](../../src/msub/subsystems/base.py)
 - 测试：[test_invariants.py](../../tests/test_invariants.py)（不变量 1、2、5、6）
 

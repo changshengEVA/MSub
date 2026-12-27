@@ -8,16 +8,16 @@
 
 ## 2. 双存储底座与模块结构
 
-- **情景事件库**（[memory_episodic.py](../../src/m_agent/subsystems/memory_episodic.py)）：
+- **情景事件库**（[memory_episodic.py](../../src/msub/subsystems/memory_episodic.py)）：
   - `EpisodicEvent` 字段：`event_id`、`created_ms`、`channel`、`entities`、`fact`（第三人称纯净客观事实）、`tone`（情绪/主观底色，与 `fact` 严格分离）、`embedding`（仅对干净 `fact` 编码向量）、`stability_ms`、`last_active_ms`、`reinforce_count`、`seeded`、`archive_id`、`source_signal_ids`。
   - `KeywordMemoryStore`（`default_threshold=0.25`, `default_min_margin=0.06`）与 `EmbeddingMemoryStore`（`default_threshold=0.56`, `default_min_margin=0.08`）。
   - 落盘 `data/envs/<name>/memory/entries.jsonl`，启动时平滑兼容加载旧版仅有 `entry_id / text / embedding / meta` 的 v1 记录。
-- **实体知识图谱**（[memory_graph.py](../../src/m_agent/subsystems/memory_graph.py)）：
+- **实体知识图谱**（[memory_graph.py](../../src/msub/subsystems/memory_graph.py)）：
   - 仅允许 `person / self / channel / concept` 四类实体节点（拒绝 `"event"` 等非法类型），写入属性/关系强制要求非空 `evidence_ids`。
   - **来源可信度防污染**：`system_verified (0.95)`、`owner_direct (0.90)`、`self_committed (0.80)`、`corroborated (0.75)`、`contact_direct (0.65)`、`group_unverified (<=0.25)`；普通群友单次口嗨无法覆写高置信属性或绑定受保护别名（如 `"主人"`），低置信未印证项（`<0.45`）按 `6h` 时间常数衰减清理。
   - 属性变更走 `superseded_by` 演化留痕，原子持久化至 `data/envs/<name>/memory/knowledge_graph.json`。
   - 纯内存微秒级 `match_entities()`、`query_1hop()` 与 `spread_2hop()`（零网络 I/O）。
-- **事件边界建构式巩固器**（[memory_consolidator.py](../../src/m_agent/subsystems/memory_consolidator.py)）与 **档案库**（[archive.py](../../src/m_agent/subsystems/archive.py)）：
+- **事件边界建构式巩固器**（[memory_consolidator.py](../../src/msub/subsystems/memory_consolidator.py)）与 **档案库**（[archive.py](../../src/msub/subsystems/archive.py)）：
   - 原始原料缓冲收录 `SENSORY_ONSET`、`THOUGHT`、`VOLITION`（**含 `<volition tool="...">` 原文**，两阶段越线按 `signal_id` 去重）、受阻/打断 `EFFERENCE_COPY` 与已闭合 `EPISODIC_INTENTION`；**排除 `MEMORY_ECHO` 与 `POLICY_SIGNAL`**，斩断回声自激繁殖。
   - 三种自然切幕边界：静默收束（默认 `episode_settle_ms=30 s`，兼容 `episode_gap_ms`）、外部活跃通道切换或 `Intention` 闭合、容量/时长上限（`24` 条或 `120 s`）。
   - `RuleConsolidator`（离线零 I/O）与 `LLMConsolidator`（线上异步建构，异常降级规则版）共同执行**信息增益门控**（零业务字符串黑名单）：纯占位刷屏/重复沉默直接产出空集合法遗忘；主体沉默但外界出现高显著新事实时仍提炼客观事件；将 `<volition tool="...">` 与对应工具返回合并转述为客观事实并同步归档至净化后的 `sim-day-NNN.md`。
@@ -26,7 +26,7 @@
 
 | `kind` | 姿态 | `p0` | `u0` | `τP` | `κ` | 典型文本格式 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `memory_echo` | 姿态 1：实体首次出场消歧（微秒级） | `0.70` | `0.78` | `20 s` | `0.0` | `（实体认知）「思妹饭Month3Day3」即「主人」（当前项目=调试 M-Agent）` |
+| `memory_echo` | 姿态 1：实体首次出场消歧（微秒级） | `0.70` | `0.78` | `20 s` | `0.0` | `（实体认知）「思妹饭Month3Day3」即「主人」（当前项目=调试 MSub）` |
 | `memory_echo` | 姿态 2：图谱引导情景模式补全 | `0.70` | `0.30 + 0.55×norm`（台上已高度重合时 `×0.22`） | `20 s` | `0.0` | `（记忆回声 · 约45分钟前 · QQ私聊）{fact}` |
 | `memory_echo` | 姿态 3：主动深回想 / 静夜 Drive 扩散 | `0.70` | `0.68` | `20 s` | `0.0` | `（记忆回声 · 约N天前）{fact}`（含 `deep_recall=True`） |
 
@@ -42,5 +42,5 @@
 
 ## 5. 代码索引
 
-- 源码：[memory.py](../../src/m_agent/subsystems/memory.py) · [memory_episodic.py](../../src/m_agent/subsystems/memory_episodic.py) · [memory_graph.py](../../src/m_agent/subsystems/memory_graph.py) · [memory_consolidator.py](../../src/m_agent/subsystems/memory_consolidator.py) · [archive.py](../../src/m_agent/subsystems/archive.py)
+- 源码：[memory.py](../../src/msub/subsystems/memory.py) · [memory_episodic.py](../../src/msub/subsystems/memory_episodic.py) · [memory_graph.py](../../src/msub/subsystems/memory_graph.py) · [memory_consolidator.py](../../src/msub/subsystems/memory_consolidator.py) · [archive.py](../../src/msub/subsystems/archive.py)
 - 测试：[test_memory_v2.py](../../tests/test_memory_v2.py) · [test_memory_and_tools.py](../../tests/test_memory_and_tools.py) · [test_gmail_and_stage.py](../../tests/test_gmail_and_stage.py) · [test_invariants.py](../../tests/test_invariants.py)

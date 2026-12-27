@@ -1,6 +1,6 @@
-# M-Agent v1 子系统机制文档索引
+# MSub 子系统机制文档索引
 
-本目录按**实际已落地的 v1 源码**（`src/m_agent/`）逐一说明无意识容器、九个平权异步子系统以及本地 `Shell Gateway` 外壳网关的运转机制。理论总纲与接口冻结规范见 [01 号架构规范](../architecture/01-system-architecture.md)。
+本目录按**实际已落地的 v1 源码**（`src/msub/`）逐一说明无意识容器、九个平权异步子系统以及本地 `Shell Gateway` 外壳网关的运转机制。理论总纲与接口冻结规范见 [01 号架构规范](../architecture/01-system-architecture.md)。
 
 > **唯一通信约定（INV-1）**：九个子系统之间**没有任何直接引用或方法调用**；跨模块交互有且仅有全局广播总线（`BroadcastPacket`）这一条只读通道。
 
@@ -22,7 +22,7 @@
 
 ## 公共信号包络（`SignalEnvelope`）
 
-所有子系统向舞台投放的信号共享同一数据结构，定义见 [signals.py](../../src/m_agent/contracts/signals.py#L22-L39)：
+所有子系统向舞台投放的信号共享同一数据结构，定义见 [signals.py](../../src/msub/contracts/signals.py#L22-L39)：
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
@@ -47,7 +47,7 @@
 
 ## 核心动力学三公式
 
-实现见 [dynamics.py](../../src/m_agent/core/dynamics.py)，默认参数 `ValveParams(u_floor=0.12, beta=0.20, theta_max=0.78, p_min=0.02)`：
+实现见 [dynamics.py](../../src/msub/core/dynamics.py)，默认参数 `ValveParams(u_floor=0.12, beta=0.20, theta_max=0.78, p_min=0.02)`：
 
 1. **台上在场痕迹 `P_i(t)`**（仅在赢得广播激活 `stage_onset_ms` 后演化；未上台者恒为 `0`，决定是否驻留 `Stage` 快照）：
    $$P_i(t) = \begin{cases} p_0 \cdot \exp\!\left(-\dfrac{\max(0,\, t - t_{\text{stage}})}{\tau_P}\right), & t_{\text{stage}} \neq \varnothing \\ 0, & t_{\text{stage}} = \varnothing \end{cases}$$

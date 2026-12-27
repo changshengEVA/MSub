@@ -4,12 +4,12 @@ const assert = require("assert");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const modelCode = fs.readFileSync(
-  path.join(ROOT, "src", "m_agent", "lab", "static", "track-model.js"),
+  path.join(ROOT, "src", "msub", "lab", "static", "track-model.js"),
   "utf8"
 );
 eval(modelCode);
 
-const M = globalThis.MAgentTrackModel;
+const M = globalThis.MSubTrackModel;
 
 // parseTime / formatTime
 assert.strictEqual(M.parseTime("83.5s"), 83500);

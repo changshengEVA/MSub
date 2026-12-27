@@ -5,11 +5,11 @@ import asyncio
 import json
 from pathlib import Path
 
-from m_agent.adapters import LabConfig
-from m_agent.core import UnconsciousContainer, ValveParams, VirtualClock
-from m_agent.gateway import ShellGateway, ws_connect
-from m_agent.lab import LabServer, LabSession
-from m_agent.subsystems import (
+from msub.adapters import LabConfig
+from msub.core import UnconsciousContainer, ValveParams, VirtualClock
+from msub.gateway import ShellGateway, ws_connect
+from msub.lab import LabServer, LabSession
+from msub.subsystems import (
     ActionSubsystem,
     AuditorySensorySubsystem,
     ConsciousnessSubsystem,
@@ -22,7 +22,7 @@ from m_agent.subsystems import (
     TextSensorySubsystem,
     VisualSensorySubsystem,
 )
-from m_agent.subsystems.consciousness import (
+from msub.subsystems.consciousness import (
     SYSTEM_PROMPT,
     ClauseParser,
     build_system_prompt,
@@ -170,7 +170,7 @@ def test_nocturnal_drive_proactive_message_not_blocked(tmp_path: Path) -> None:
                     self.closed = True
 
             fake_conn = _FakeConn()
-            from m_agent.gateway.hub import _ShellClient
+            from msub.gateway.hub import _ShellClient
             cli = _ShellClient(shell_id="s1", conn=fake_conn)  # type: ignore[arg-type]
             gateway._clients[cli.shell_id] = cli
             gateway._handle_message(
@@ -233,7 +233,7 @@ def test_offline_and_missing_channel_obstacle_feedback_with_loop_guard(tmp_path:
                     self.closed = True
 
             fake_conn = _FakeConn()
-            from m_agent.gateway.hub import _ShellClient
+            from msub.gateway.hub import _ShellClient
             cli = _ShellClient(shell_id="s1", conn=fake_conn)  # type: ignore[arg-type]
             gateway._clients[cli.shell_id] = cli
             gateway._handle_message(cli, {"type": "register", "channel": "im_qq", "description": "QQ"})

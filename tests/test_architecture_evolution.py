@@ -6,12 +6,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from m_agent.adapters import LabConfig
-from m_agent.contracts import SignalKind
-from m_agent.core import P_MIN, UnconsciousContainer, ValveParams, VirtualClock, presence
-from m_agent.lab import LabSession
-from m_agent.gateway import ShellGateway
-from m_agent.subsystems import (
+from msub.adapters import LabConfig
+from msub.contracts import SignalKind
+from msub.core import P_MIN, UnconsciousContainer, ValveParams, VirtualClock, presence
+from msub.lab import LabSession
+from msub.gateway import ShellGateway
+from msub.subsystems import (
     ActionSubsystem,
     BaseSubsystem,
     ConsciousnessSubsystem,
@@ -22,7 +22,7 @@ from m_agent.subsystems import (
     RecordingBackend,
     SensorySubsystem,
 )
-from m_agent.subsystems.consciousness import SYSTEM_PROMPT, build_system_prompt
+from msub.subsystems.consciousness import SYSTEM_PROMPT, build_system_prompt
 
 
 class _ScriptedBackend:
@@ -150,7 +150,7 @@ def test_gateway_output_status_failed_writes_efference_copy_and_keeps_origin(tmp
                 async def close(self, code: int = 1000, reason: str = "") -> None:
                     self.closed = True
 
-            from m_agent.gateway.hub import _ShellClient
+            from msub.gateway.hub import _ShellClient
 
             fake_conn = _FakeConn()
             cli = _ShellClient(shell_id="qq1", conn=fake_conn)  # type: ignore[arg-type]

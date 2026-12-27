@@ -4,15 +4,15 @@ const path = require("path");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const indexHtml = fs.readFileSync(
-  path.join(ROOT, "src", "m_agent", "lab", "static", "index.html"),
+  path.join(ROOT, "src", "msub", "lab", "static", "index.html"),
   "utf8"
 );
 const mirrorCode = fs.readFileSync(
-  path.join(ROOT, "src", "m_agent", "lab", "static", "trace-mirror.js"),
+  path.join(ROOT, "src", "msub", "lab", "static", "trace-mirror.js"),
   "utf8"
 );
 const labCode = fs.readFileSync(
-  path.join(ROOT, "src", "m_agent", "lab", "static", "lab.js"),
+  path.join(ROOT, "src", "msub", "lab", "static", "lab.js"),
   "utf8"
 );
 

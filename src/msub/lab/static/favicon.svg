@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="MSub Icon">
+  <defs>
+    <linearGradient id="msub-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1222" />
+      <stop offset="100%" stop-color="#040711" />
+    </linearGradient>
+    <radialGradient id="msub-glow" cx="40.5" cy="17.5" r="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.26" />
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#040711" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="msub-theta" x1="10" y1="35" x2="54" y2="35" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0" />
+      <stop offset="15%" stop-color="#38BDF8" stop-opacity="0.36" />
+      <stop offset="85%" stop-color="#38BDF8" stop-opacity="0.36" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="msub-wave" x1="11" y1="35" x2="53" y2="17.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94A3B8" />
+      <stop offset="28%" stop-color="#E6EDF7" />
+      <stop offset="72%" stop-color="#7DD3FC" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="msub-node" x1="36.5" y1="13.5" x2="44.5" y2="21.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DDD6FE" />
+      <stop offset="55%" stop-color="#A78BFA" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <clipPath id="msub-above">
+      <rect x="0" y="0" width="64" height="35" />
+    </clipPath>
+    <mask id="msub-cut">
+      <rect width="64" height="64" fill="#FFFFFF" />
+      <circle cx="40.5" cy="17.5" r="7.5" fill="#000000" />
+    </mask>
+  </defs>
+
+  <rect width="64" height="64" rx="15" fill="url(#msub-bg)" />
+  <rect width="64" height="64" rx="15" fill="url(#msub-glow)" />
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" fill="none" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="1" />
+
+  <line x1="10" y1="35" x2="54" y2="35" stroke="url(#msub-theta)" stroke-width="1.9" stroke-linecap="round" />
+
+  <path
+    d="M 11 35 L 14 35 C 17.2 35 18.8 21.5 22 21.5 C 25.8 21.5 27.2 43.5 31 43.5 C 35.0 43.5 36.5 17.5 40.5 17.5 C 44.5 17.5 45.8 35 49 35 L 53 35"
+    fill="none"
+    stroke="#38BDF8"
+    stroke-opacity="0.45"
+    stroke-width="4.8"
+    stroke-linecap="round"
+    mask="url(#msub-cut)"
+  />
+
+  <path
+    d="M 11 35 L 14 35 C 17.2 35 18.8 21.5 22 21.5 C 25.8 21.5 27.2 43.5 31 43.5 C 35.0 43.5 36.5 17.5 40.5 17.5 C 44.5 17.5 45.8 35 49 35 L 53 35"
+    fill="none"
+    stroke="url(#msub-wave)"
+    stroke-width="4.8"
+    stroke-linecap="round"
+    clip-path="url(#msub-above)"
+    mask="url(#msub-cut)"
+  />
+
+  <circle cx="40.5" cy="17.5" r="4.45" fill="url(#msub-node)" />
+</svg>

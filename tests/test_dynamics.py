@@ -4,8 +4,8 @@ from __future__ import annotations
 import math
 import random
 
-from m_agent.contracts import SignalEnvelope, SignalKind
-from m_agent.core import (
+from msub.contracts import SignalEnvelope, SignalKind
+from msub.core import (
     P_MIN,
     ValveParams,
     find_next_crossing,

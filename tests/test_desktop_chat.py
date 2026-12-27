@@ -6,15 +6,15 @@ from pathlib import Path
 import time
 from urllib.request import ProxyHandler, build_opener
 
-from m_agent.adapters import Endpoint, LabConfig
-from m_agent.chat import (
+from msub.adapters import Endpoint, LabConfig
+from msub.chat import (
     BackgroundChatRuntime,
     load_chat_html,
     project_trace_for_chat,
     resolve_chat_backend,
 )
-from m_agent.core.trace import TraceRecord
-from m_agent.profiles import ProfileManager
+from msub.core.trace import TraceRecord
+from msub.profiles import ProfileManager
 
 
 def test_project_trace_for_chat() -> None:
@@ -212,7 +212,7 @@ def test_background_chat_runtime_shared_session_and_reset(tmp_path: Path) -> Non
 
 def test_chat_html_minimal_personal_constraints() -> None:
     html = load_chat_html()
-    assert "<title>M-Agent</title>" in html
+    assert "<title>MSub</title>" in html
     assert "http://" not in html and "https://" not in html
     assert "body:not(.show-inner) .inner-row" in html
     assert "e.isComposing" in html
@@ -349,8 +349,8 @@ def test_project_trace_for_chat_multi_channel_isolation() -> None:
 def test_chat_auto_attaches_to_running_serve_and_routes_across_multiple_shells(tmp_path: Path) -> None:
     import asyncio
     import threading
-    from m_agent.lab import LabServer, LabSession
-    from m_agent.shells import GatewayShellClient
+    from msub.lab import LabServer, LabSession
+    from msub.shells import GatewayShellClient
 
     pm = ProfileManager(tmp_path / "data")
     main_info = pm.resolve_for_chat("main")

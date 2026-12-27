@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from m_agent.adapters import (
+from msub.adapters import (
     EmbeddingClient,
     Endpoint,
     LabConfig,
@@ -17,31 +17,32 @@ from m_agent.adapters import (
 
 
 def test_read_env_and_lab_config_optional(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in (
-        "M_AGENT_LLM_BASE_URL",
-        "M_AGENT_LLM_MODEL",
-        "M_AGENT_LLM_API_KEY",
-        "M_AGENT_LLM_TIMEOUT",
-        "M_AGENT_EMBED_BASE_URL",
-        "M_AGENT_EMBED_MODEL",
-        "M_AGENT_EMBED_API_KEY",
-        "M_AGENT_EMBED_DIMENSIONS",
-        "M_AGENT_EMBED_TIMEOUT",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    for prefix in ("MSUB_", "M_AGENT_"):
+        for suffix in (
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+            "LLM_API_KEY",
+            "LLM_TIMEOUT",
+            "EMBED_BASE_URL",
+            "EMBED_MODEL",
+            "EMBED_API_KEY",
+            "EMBED_DIMENSIONS",
+            "EMBED_TIMEOUT",
+        ):
+            monkeypatch.delenv(prefix + suffix, raising=False)
 
     env_file = tmp_path / ".env"
     env_file.write_text(
         "# comment\n"
-        "M_AGENT_LLM_BASE_URL='https://api.example.com/v1'\n"
-        "M_AGENT_LLM_MODEL=demo-model\n"
-        "M_AGENT_LLM_API_KEY=sk-test-123\n"
-        "export M_AGENT_EMBED_DIMENSIONS=256\n",
+        "MSUB_LLM_BASE_URL='https://api.example.com/v1'\n"
+        "MSUB_LLM_MODEL=demo-model\n"
+        "MSUB_LLM_API_KEY=sk-test-123\n"
+        "export MSUB_EMBED_DIMENSIONS=256\n",
         encoding="utf-8",
     )
     vals = read_env(env_file)
-    assert vals["M_AGENT_LLM_BASE_URL"] == "https://api.example.com/v1"
-    assert vals["M_AGENT_EMBED_DIMENSIONS"] == "256"
+    assert vals["MSUB_LLM_BASE_URL"] == "https://api.example.com/v1"
+    assert vals["MSUB_EMBED_DIMENSIONS"] == "256"
 
     cfg = LabConfig.load(env_file)
     assert cfg.llm is not None
@@ -49,6 +50,38 @@ def test_read_env_and_lab_config_optional(tmp_path: Path, monkeypatch: pytest.Mo
     assert cfg.embedding_dimensions == 256
     pub = str(cfg.public())
     assert "sk-test-123" not in pub
+
+
+def test_legacy_m_agent_env_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for prefix in ("MSUB_", "M_AGENT_"):
+        for suffix in (
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+            "LLM_API_KEY",
+            "LLM_TIMEOUT",
+            "EMBED_DIMENSIONS",
+            "QQ_PRIMARY_USER",
+        ):
+            monkeypatch.delenv(prefix + suffix, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "M_AGENT_LLM_BASE_URL=https://api.example.com/v1\n"
+        "M_AGENT_LLM_MODEL=legacy-model\n"
+        "M_AGENT_LLM_API_KEY=sk-legacy\n"
+        "M_AGENT_EMBED_DIMENSIONS=512\n"
+        "M_AGENT_QQ_PRIMARY_USER=10086\n",
+        encoding="utf-8",
+    )
+    cfg = LabConfig.load(env_file)
+    assert cfg.llm is not None and cfg.llm.model == "legacy-model"
+    assert cfg.embedding_dimensions == 512
+    assert cfg.qq.primary_user == "10086"
+    # MSUB_* takes precedence over M_AGENT_* in os.environ.
+    monkeypatch.setenv("M_AGENT_LLM_MODEL", "legacy-env")
+    monkeypatch.setenv("MSUB_LLM_MODEL", "msub-env")
+    cfg2 = LabConfig.load(env_file)
+    assert cfg2.llm is not None and cfg2.llm.model == "msub-env"
 
 
 def test_endpoint_validation() -> None:

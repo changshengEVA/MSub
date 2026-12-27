@@ -1,4 +1,4 @@
-"""Convenience launcher for the M-Agent v1 lab without requiring editable install."""
+"""Convenience launcher for the MSub lab without requiring editable install."""
 from pathlib import Path
 import sys
 
@@ -7,7 +7,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from m_agent.__main__ import main  # noqa: E402
+from msub.__main__ import main  # noqa: E402
 
 if __name__ == "__main__":
     raise SystemExit(main())

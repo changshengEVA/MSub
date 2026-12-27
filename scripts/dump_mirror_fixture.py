@@ -10,7 +10,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from m_agent.core import (  # noqa: E402
+from msub.core import (  # noqa: E402
     P_MIN,
     UnconsciousContainer,
     ValveParams,
@@ -21,8 +21,8 @@ from m_agent.core import (  # noqa: E402
     urgency,
     vitality,
 )
-from m_agent.lab.tracks import load_builtin_track, schedule_track  # noqa: E402
-from m_agent.subsystems import (  # noqa: E402
+from msub.lab.tracks import load_builtin_track, schedule_track  # noqa: E402
+from msub.subsystems import (  # noqa: E402
     ActionSubsystem,
     ConsciousnessSubsystem,
     DriveSubsystem,

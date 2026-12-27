@@ -10,15 +10,15 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-from m_agent.adapters import (
+from msub.adapters import (
     GmailClient,
     GmailConfig,
     GmailOAuthManager,
     LabConfig,
     load_gmail_client_json,
 )
-from m_agent.core import UnconsciousContainer, VirtualClock
-from m_agent.subsystems import (
+from msub.core import UnconsciousContainer, VirtualClock
+from msub.subsystems import (
     ActionSubsystem,
     ConsciousnessSubsystem,
     DriveSubsystem,
@@ -34,14 +34,15 @@ def _b64url(text: str) -> str:
 
 
 def test_load_gmail_client_json_and_lab_config_public(tmp_path: Path, monkeypatch) -> None:
-    for k in (
-        "M_AGENT_GMAIL_CLIENT_ID",
-        "M_AGENT_GMAIL_CLIENT_SECRET",
-        "M_AGENT_GMAIL_CREDENTIALS",
-        "M_AGENT_GMAIL_PROXY",
-        "M_AGENT_GMAIL_TOKEN_PATH",
-    ):
-        monkeypatch.delenv(k, raising=False)
+    for pfx in ("MSUB_", "M_AGENT_"):
+        for suffix in (
+            "GMAIL_CLIENT_ID",
+            "GMAIL_CLIENT_SECRET",
+            "GMAIL_CREDENTIALS",
+            "GMAIL_PROXY",
+            "GMAIL_TOKEN_PATH",
+        ):
+            monkeypatch.delenv(pfx + suffix, raising=False)
 
     creds_path = tmp_path / "client_secret.json"
     creds_path.write_text(
@@ -64,7 +65,7 @@ def test_load_gmail_client_json_and_lab_config_public(tmp_path: Path, monkeypatc
     assert token_uri.startswith("https://")
 
     env_file = tmp_path / ".env"
-    env_file.write_text(f"M_AGENT_GMAIL_CREDENTIALS={creds_path}\n", encoding="utf-8")
+    env_file.write_text(f"MSUB_GMAIL_CREDENTIALS={creds_path}\n", encoding="utf-8")
     cfg = LabConfig.load(env_file)
     assert cfg.gmail is not None
     pub = json.dumps(cfg.public())
@@ -230,7 +231,7 @@ def test_gmail_client_recent_search_read_and_thread(tmp_path: Path) -> None:
         if "/messages/" in parsed.path:
             mid = parsed.path.rsplit("/", 1)[-1]
             if mid not in sample_msgs:
-                from m_agent.adapters.gmail import GmailError
+                from msub.adapters.gmail import GmailError
 
                 raise GmailError("not found", status_code=404)
             return sample_msgs[mid]

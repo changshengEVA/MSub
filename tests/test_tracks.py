@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from m_agent.adapters import LabConfig
-from m_agent.lab import (
+from msub.adapters import LabConfig
+from msub.lab import (
     LabSession,
     delete_user_track,
     list_builtin_tracks,

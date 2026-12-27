@@ -6,11 +6,11 @@ from pathlib import Path
 import time
 from typing import Any
 
-from m_agent.adapters import LabConfig, QQShellConfig
-from m_agent.gateway import WebSocketConnection, is_websocket_upgrade, ws_connect
-from m_agent.lab import LabServer, LabSession
-from m_agent.shells import OneBotQQShell, parse_onebot_message
-from m_agent.subsystems import RecordingBackend
+from msub.adapters import LabConfig, QQShellConfig
+from msub.gateway import WebSocketConnection, is_websocket_upgrade, ws_connect
+from msub.lab import LabServer, LabSession
+from msub.shells import OneBotQQShell, parse_onebot_message
+from msub.subsystems import RecordingBackend
 
 
 def test_parse_onebot_message_array_and_cq() -> None:

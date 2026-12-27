@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from m_agent.contracts import SignalKind
-from m_agent.core import UnconsciousContainer, VirtualClock
-from m_agent.subsystems import (
+from msub.contracts import SignalKind
+from msub.core import UnconsciousContainer, VirtualClock
+from msub.subsystems import (
     ActionSubsystem,
     ConsciousnessSubsystem,
     DriveSubsystem,
@@ -25,8 +25,8 @@ from m_agent.subsystems import (
     RuleConsolidator,
     SensorySubsystem,
 )
-from m_agent.subsystems.memory import _format_memory_echo
-from m_agent.subsystems.memory_episodic import EpisodicEvent
+from msub.subsystems.memory import _format_memory_echo
+from msub.subsystems.memory_episodic import EpisodicEvent
 
 
 class _FakeEmbedClient:
@@ -65,7 +65,7 @@ def test_startup_latency_coalesces_entity_cognition_echo() -> None:
     graph.set_attribute(
         "qq_user:10001",
         "当前项目",
-        "调试 M-Agent",
+        "调试 MSub",
         trust_tier="owner_direct",
         evidence_ids=["mem:seed1"],
         now_ms=0,
@@ -100,7 +100,7 @@ def test_startup_latency_coalesces_entity_cognition_echo() -> None:
     req_user = backend.requests[0].messages[1]["content"]
     assert "思妹饭Month3Day3刚才说了个想法" in req_user
     assert "实体认知" in req_user
-    assert "调试 M-Agent" in req_user
+    assert "调试 MSub" in req_user
 
     # Mentioning the same entity again within 10 minutes emits ZERO duplicate entity cognition echoes.
     entity_echoes_before = [
@@ -362,25 +362,25 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
     store = KeywordMemoryStore()
     graph = EntityKnowledgeGraph()
     graph.upsert_entity("qq_user:10001", "思妹饭", "person", trust_tier="owner_direct", now_ms=0)
-    graph.upsert_entity("topic:magent", "M-Agent", "concept", trust_tier="owner_direct", now_ms=0)
+    graph.upsert_entity("topic:msub", "MSub", "concept", trust_tier="owner_direct", now_ms=0)
     eid = asyncio.run(
         store.add_event(
-            "思妹饭正在调试 M-Agent 记忆图谱模块",
+            "思妹饭正在调试 MSub 记忆图谱模块",
             created_ms=0,
             channel="im_qq",
-            entities=["qq_user:10001", "topic:magent"],
+            entities=["qq_user:10001", "topic:msub"],
             seeded=True,
         )
     )
     graph.set_relation(
-        "qq_user:10001", "正在开发", "topic:magent", trust_tier="owner_direct", evidence_ids=[eid], now_ms=0
+        "qq_user:10001", "正在开发", "topic:msub", trust_tier="owner_direct", evidence_ids=[eid], now_ms=0
     )
 
     backend = _ScriptedBackend([
         "<thought>完全不相干的想法。</thought>",
         "<thought>嗯，先听着。</thought>",
         "<thought>先等等看。</thought>",
-        '<volition channel="im_qq">我记得思妹饭确实在调试 M-Agent 记忆图谱模块。</volition>',
+        '<volition channel="im_qq">我记得思妹饭确实在调试 MSub 记忆图谱模块。</volition>',
     ])
     cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
     memory = MemorySubsystem(store, graph=graph, min_latency_ms=100, refractory_ms=1_000)
@@ -392,7 +392,7 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
     orig_rc = ev.reinforce_count
 
     clock.advance_to(10_000)
-    sensory.ingest("M-Agent 记忆图谱", channel="dialog", origin="im_qq")
+    sensory.ingest("MSub 记忆图谱", channel="dialog", origin="im_qq")
     clock.advance_to(12_000)
     # Consciousness emitted an unrelated thought -> MUST NOT reinforce yet!
     assert ev.reinforce_count == orig_rc
@@ -400,7 +400,7 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
 
     # Advance past the 60s reinforcement window & stage decay so the second echo and adopting thought both broadcast.
     clock.advance_to(80_000)
-    sensory.ingest("记得 M-Agent 记忆图谱模块吗？", channel="dialog", origin="im_qq")
+    sensory.ingest("记得 MSub 记忆图谱模块吗？", channel="dialog", origin="im_qq")
     clock.advance_to(82_000)
     assert ev.reinforce_count == orig_rc + 1
     assert ev.stability_ms == pytest.approx(orig_stab * 1.35)
@@ -415,10 +415,10 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
     store2 = KeywordMemoryStore()
     graph2 = EntityKnowledgeGraph()
     graph2.upsert_entity("qq_user:10001", "思妹饭", "person", trust_tier="owner_direct", now_ms=0)
-    graph2.upsert_entity("topic:magent", "M-Agent", "concept", trust_tier="owner_direct", now_ms=0)
+    graph2.upsert_entity("topic:msub", "MSub", "concept", trust_tier="owner_direct", now_ms=0)
     graph2.upsert_entity("topic:sqlite", "SQLite档案", "concept", trust_tier="owner_direct", now_ms=0)
-    graph2.set_relation("qq_user:10001", "开发", "topic:magent", trust_tier="owner_direct", evidence_ids=["e1"], now_ms=0)
-    graph2.set_relation("topic:magent", "使用", "topic:sqlite", trust_tier="owner_direct", evidence_ids=["e2"], now_ms=0)
+    graph2.set_relation("qq_user:10001", "开发", "topic:msub", trust_tier="owner_direct", evidence_ids=["e1"], now_ms=0)
+    graph2.set_relation("topic:msub", "使用", "topic:sqlite", trust_tier="owner_direct", evidence_ids=["e2"], now_ms=0)
     asyncio.run(archive2.write_memo("SQLite档案支持中文FTS5全文检索", created_ms=0))
 
     memory2 = MemorySubsystem(store2, graph=graph2, archive=archive2, min_latency_ms=100)

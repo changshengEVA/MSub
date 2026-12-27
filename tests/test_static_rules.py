@@ -14,9 +14,10 @@ BANNED = [
 
 
 def test_no_naked_clock_reads_in_core_and_subsystems() -> None:
-    targets = [ROOT / "src" / "m_agent" / "core", ROOT / "src" / "m_agent" / "subsystems"]
+    targets = [ROOT / "src" / "msub" / "core", ROOT / "src" / "msub" / "subsystems"]
     violations: list[str] = []
     for base in targets:
+        assert base.is_dir(), f"Expected directory missing: {base}"
         for path in base.rglob("*.py"):
             if path.name == "clock_impl.py":
                 continue

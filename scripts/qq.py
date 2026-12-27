@@ -1,4 +1,4 @@
-"""Convenience launcher for the M-Agent QQ (OneBot v11 / NapCatQQ) peripheral shell."""
+"""Convenience launcher for the MSub QQ (OneBot v11 / NapCatQQ) peripheral shell."""
 from pathlib import Path
 import sys
 
@@ -7,7 +7,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from m_agent.__main__ import main  # noqa: E402
+from msub.__main__ import main  # noqa: E402
 
 if __name__ == "__main__":
     raise SystemExit(main(["shell", "qq", *sys.argv[1:]]))

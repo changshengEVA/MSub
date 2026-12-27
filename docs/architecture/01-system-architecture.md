@@ -1,14 +1,14 @@
-# M-Agent 第一版技术架构规范（v1.0）
+# MSub 第一版技术架构规范（v1.0）
 
 > **文件编号**：01 号正式技术架构文档  
 > **版本**：v1.0（第一版工程实现基准）  
 > **日期**：2026 年 12 月  
 > **分支**：`world-sync`  
-> **理论基准**：[M-Agent 极简主体认知理论（v1.0）](../reference/m-agent-theory-v1.pdf)（双变量信号详细推导另见 [P-U 动力学专题导读](../reference/p-u-dynamics-guide.pdf)）  
+> **理论基准**：[MSub 极简主体认知理论（v1.0）](../reference/m-agent-theory-v1.pdf)（双变量信号详细推导另见 [P-U 动力学专题导读](../reference/p-u-dynamics-guide.pdf)）  
 > **思想演进记录**：[阶段一](../reference/stage-1.md) · [阶段二](../reference/stage-2.md) · [阶段三](../reference/stage-3.md) · [阶段四](../reference/stage-4.md)  
-> **定位**：面向 `src/m_agent/` 核心运行时落地的正式系统架构与接口契约规范。本版彻底消解早期过渡稿中的悬空灰盒与固定频率轮询切帧，确立**无意识基础设施容器 + 双变量 `(P, U, κ)` 动力学 + 无状态实时门槛阀门 `Θ(t)` + 舞台内平权流式意识模块**的完整工程闭环。
+> **定位**：面向 `src/msub/` 核心运行时落地的正式系统架构与接口契约规范。本版彻底消解早期过渡稿中的悬空灰盒与固定频率轮询切帧，确立**无意识基础设施容器 + 双变量 `(P, U, κ)` 动力学 + 无状态实时门槛阀门 `Θ(t)` + 舞台内平权流式意识模块**的完整工程闭环。
 
-![M-Agent 第一版技术架构总图（v1.0）](../assets/m-agent-architecture-v1.0.png)
+![MSub 第一版技术架构总图（v1.0）](../assets/m-agent-architecture-v1.0.png)
 
 ---
 
@@ -16,7 +16,7 @@
 
 ### 1.1 系统架构定位
 
-M-Agent 是一个**去中心化主体认知运行时（Decentralized Subject Cognitive Runtime）**。与将大语言模型（LLM）置于系统顶层充当“任务编排器”或“全局事务总管”的主流 Agent 架构不同，M-Agent 在工程上严格实施以下结构反转：
+MSub 是一个**去中心化主体认知运行时（Decentralized Subject Cognitive Runtime）**。与将大语言模型（LLM）置于系统顶层充当“任务编排器”或“全局事务总管”的主流 Agent 架构不同，MSub 在工程上严格实施以下结构反转：
 
 1. **无意识容器为底层宿主**：由 `UnconsciousContainer` 统一承载单调物理时间 `Δt`、各子系统暂存信号的自然衰减与充放电演化、无状态实时门槛竞选，以及全局广播分发。
 2. **当代 LLM 为舞台内平权模块**：意识流模块（`ConsciousnessSubsystem`）嵌于容器内部，不持有全局工具调度表，亦无权绕过广播总线直接读写任何其他子系统的私有状态。
@@ -75,7 +75,7 @@ stateDiagram-v2
     Evaporated --> [*]
 ```
 
-### 2.2 核心接口契约定义（`m_agent.contracts`）
+### 2.2 核心接口契约定义（`msub.contracts`）
 
 以下为系统层冻结的核心类型与协议契约（Python 3.10+ 规范描述）：
 
@@ -201,7 +201,7 @@ class StreamingConsciousness(Subsystem, Protocol):
 
 ---
 
-## 第 3 章　无意识基础设施容器运行时（`m_agent.core`）
+## 第 3 章　无意识基础设施容器运行时（`msub.core`）
 
 ### 3.1 无状态实时门槛竞选阀门（`CompetitionValve`）
 
@@ -266,7 +266,7 @@ sequenceDiagram
 
 ---
 
-## 第 4 章　舞台内六类基准平权子系统规范（`m_agent.subsystems`）
+## 第 4 章　舞台内六类基准平权子系统规范（`msub.subsystems`）
 
 > 按 v1 实际落地源码逐一整理的运转机制、实算时间线与已知局限见 [子系统机制文档](../subsystems/README.md)。
 
@@ -337,7 +337,7 @@ sequenceDiagram
 
 ### 5.1 开源平权子系统接入契约
 
-社区贡献者可在不修改 `m_agent.core` 任何一行代码的前提下，通过实现 `Subsystem` 协议将新能力平权注册进容器：
+社区贡献者可在不修改 `msub.core` 任何一行代码的前提下，通过实现 `Subsystem` 协议将新能力平权注册进容器：
 
 - **多模态流式传感器插件**（语音流 VAD、视觉变化检测、系统事件监听）：将原始连续流转换为变化边缘触发的 `SENSORY_ONSET` 包络。
 - **异步动态工具链插件**：将耗时外部工具封装为认领特定 `VOLITION` 载荷的执行节点，执行期间维护在途 `EFFERENCE_COPY` 并将工具返回结果通过感官/事件回流舞台。
@@ -370,15 +370,15 @@ class PreValveCalibrator(Protocol):
 
 ## 第 6 章　代码工程拓扑、可观测性与机制验收准则
 
-### 6.1 `src/m_agent/` 模块目录蓝图
+### 6.1 `src/msub/` 模块目录蓝图
 
 严格对齐项目根目录 [pyproject.toml](../../pyproject.toml) 的 `src` 包结构，第一版核心代码按以下职责解耦组织：
 
 ```text
 src/
-└── m_agent/
+└── msub/
     ├── __init__.py
-    ├── __main__.py                 # CLI 入口（python -m m_agent lab）
+    ├── __main__.py                 # CLI 入口（python -m msub lab）
     ├── py.typed
     ├── contracts/                  # 零依赖纯数据契约与 Protocol 接口层
     │   ├── clock.py                # RuntimeContext, CancelHandle
