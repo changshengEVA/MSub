@@ -1,21 +1,21 @@
 <div align="center">
 
-<img src="docs/assets/msub-icon.svg" alt="MSub Icon" width="76" height="76" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/msub-hero-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/msub-hero-light.svg" />
+  <img alt="MSub — MindSubstrata" src="docs/assets/msub-hero-dark.svg" width="100%" />
+</picture>
 
-# MSub
+**承载连续心智的无意识基底与去中心化认知运行时**
 
-**MindSubstrata** —— 承载连续心智的无意识基底与去中心化认知运行时
-
-![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square&logo=python&logoColor=white)
-![Zero Dependencies](https://img.shields.io/badge/Runtime%20Deps-0%20(Stdlib%20Only)-34d399?style=flat-square)
-![License MIT](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-334155?style=flat-square&labelColor=1e293b&logo=python&logoColor=94a3b8)
+![Zero Dependencies](https://img.shields.io/badge/Runtime%20Deps-0%20(Stdlib%20Only)-334155?style=flat-square&labelColor=1e293b)
+![Continuous Time](https://img.shields.io/badge/Dynamics-Continuous%20%CE%94t-334155?style=flat-square&labelColor=1e293b)
+![License MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square&labelColor=1e293b)
 
 连续物理时间 `(P, U, κ, Θ)` · 无状态门槛点火 · 零固定轮询 · 一脑多壳（Desktop / QQ / Web Lab）
 
 </div>
-
-> 原名 **M-Agent**（始于对记忆与主体连续在场的探索；早期中心化责任主体版本存档于标签 `v0.4-subject-runtime`）。  
-> **平滑兼容**：新代码与配置统一使用 `msub` / `MSUB_*`，同时 `.env` 加载器完全向后兼容旧版 `M_AGENT_*` 变量名，无需立即改动现有私有配置。
 
 ---
 
@@ -164,6 +164,7 @@ msub env remove exp1                               # 删除档位
 - **宣传片分镜剧本**：[《MSub：撤掉舞台之上的总导演》](docs/msub-promo-script.md)
 - **理论PDF**：[极简主体认知理论（v1.0）](docs/reference/m-agent-theory-v1.pdf) · [P-U 动力学专题导读](docs/reference/p-u-dynamics-guide.pdf)
 - **思想演进记录**：[阶段一：主体智能如何存在](docs/reference/stage-1.md) · [阶段二：主体连续性存在机制](docs/reference/stage-2.md) · [阶段三：责任主体与工作区记忆](docs/reference/stage-3.md) · [阶段四：理智是在舞台之上还是之中？](docs/reference/stage-4.md)
+- **历史版本归档**：项目原名 `M-Agent`（始于对记忆与主体连续在场的探索），早期中心化责任主体实现存档于标签 `v0.4-subject-runtime`。
 
 ---
 
