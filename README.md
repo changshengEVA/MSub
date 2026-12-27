@@ -1,10 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/msub-hero-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/msub-hero-light.svg" />
-  <img alt="MSub — MindSubstrata" src="docs/assets/msub-hero-dark.svg" width="100%" />
-</picture>
+<img alt="MSub — MindSubstrata" src="docs/assets/msub-hero.svg" width="100%" />
 
 **承载连续心智的无意识基底与去中心化认知运行时**
 

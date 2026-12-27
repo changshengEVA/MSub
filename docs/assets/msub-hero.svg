@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 264" width="960" height="264" role="img" aria-label="MSub — MindSubstrata">
+  <defs>
+    <clipPath id="ms-card-clip">
+      <rect x="0" y="0" width="960" height="264" rx="20" />
+    </clipPath>
+    <linearGradient id="ms-bg" x1="0" y1="0" x2="960" y2="264" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1326" />
+      <stop offset="52%" stop-color="#060B17" />
+      <stop offset="100%" stop-color="#030610" />
+    </linearGradient>
+    <linearGradient id="ms-rim" x1="0" y1="0" x2="960" y2="264" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.34" />
+      <stop offset="45%" stop-color="#38bdf8" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#94a3b8" stop-opacity="0.14" />
+    </linearGradient>
+    <radialGradient id="ms-glow-left" cx="176" cy="56" r="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.10" />
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.03" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="ms-glow-right" cx="680" cy="54" r="250" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.09" />
+      <stop offset="58%" stop-color="#6366f1" stop-opacity="0.025" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="ms-bloom" cx="820.6" cy="118.0" r="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.25" />
+      <stop offset="46%" stop-color="#f59e0b" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="ms-datum" x1="62" y1="122" x2="900" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0" />
+      <stop offset="32%" stop-color="#38bdf8" stop-opacity="0.10" />
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="ms-mgrad" x1="5" y1="66" x2="67" y2="13" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.78" />
+      <stop offset="48%" stop-color="#f1f5f9" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="ms-mnode" x1="47" y1="8" x2="57" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ddd6fe" />
+      <stop offset="55%" stop-color="#a78bfa" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="ms-subgrad" x1="82" y1="14" x2="228" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="70%" stop-color="#e6edf7" />
+      <stop offset="100%" stop-color="#7dd3fc" />
+    </linearGradient>
+    <clipPath id="ms-mabove">
+      <rect x="-10" y="-10" width="90" height="51" />
+    </clipPath>
+    <mask id="ms-mcut" maskUnits="userSpaceOnUse" x="-20" y="-20" width="300" height="120">
+      <rect x="-20" y="-20" width="300" height="120" fill="#FFFFFF" />
+      <circle cx="52" cy="13" r="9.6" fill="#000000" />
+    </mask>
+    <linearGradient id="ms-hfade" x1="374" y1="0" x2="920" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0" />
+      <stop offset="16%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="84%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+    <mask id="ms-submask" maskUnits="userSpaceOnUse" x="364" y="140" width="576" height="124">
+      <rect x="364" y="140" width="576" height="124" fill="url(#ms-hfade)" />
+    </mask>
+    <linearGradient id="ms-bridge" x1="186" y1="208" x2="426" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0" />
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="ms-rise" x1="504" y1="226" x2="820.6" y2="118.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0" />
+      <stop offset="35%" stop-color="#38bdf8" stop-opacity="0.48" />
+      <stop offset="76%" stop-color="#fbbf24" stop-opacity="0.88" />
+      <stop offset="100%" stop-color="#fef3c7" stop-opacity="0.98" />
+    </linearGradient>
+    <linearGradient id="ms-focus" x1="154.3" y1="13.5" x2="164.7" y2="23.9" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef3c7" />
+      <stop offset="65%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#a78bfa" />
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="264" rx="20" fill="url(#ms-bg)" />
+
+  <g clip-path="url(#ms-card-clip)">
+    <circle cx="176" cy="56" r="260" fill="url(#ms-glow-left)" />
+    <circle cx="680" cy="54" r="250" fill="url(#ms-glow-right)" />
+    <circle cx="820.6" cy="118.0" r="124" fill="url(#ms-bloom)" />
+
+    <line x1="62" y1="122" x2="900" y2="122" stroke="url(#ms-datum)" stroke-width="1" stroke-dasharray="3 7" />
+
+    <path d="M 186 208 C 264 220, 340 202, 426 214" fill="none" stroke="url(#ms-bridge)" stroke-width="1.25" stroke-linecap="round" />
+
+    <g mask="url(#ms-submask)">
+      <path d="M 374 184 C 484 164, 589 196, 704 174 C 784 158, 854 186, 920 172" fill="none" stroke="#22D3EE" stroke-opacity="0.32" stroke-width="1.45" stroke-linecap="round" />
+      <path d="M 386 196 C 504 214, 604 172, 722 192 C 799 206, 859 180, 916 194" fill="none" stroke="#38BDF8" stroke-opacity="0.36" stroke-width="1.55" stroke-linecap="round" />
+      <path d="M 404 210 C 529 186, 629 222, 748 200 C 814 188, 869 214, 910 206" fill="none" stroke="#34D399" stroke-opacity="0.25" stroke-width="1.3" stroke-linecap="round" />
+      <path d="M 418 222 C 549 238, 644 200, 764 218 C 824 228, 874 210, 906 220" fill="none" stroke="#60A5FA" stroke-opacity="0.27" stroke-width="1.3" stroke-linecap="round" />
+      <path d="M 438 234 C 559 220, 659 244, 776 230 C 829 224, 869 238, 900 234" fill="none" stroke="#F472B6" stroke-opacity="0.18" stroke-width="1.15" stroke-linecap="round" />
+    </g>
+
+    <g transform="translate(660, 116) rotate(-6)">
+      <ellipse cx="0" cy="0" rx="206" ry="60" fill="none" stroke="#94a3b8" stroke-opacity="0.14" stroke-width="0.95" />
+      <ellipse cx="0" cy="0" rx="104" ry="30" fill="none" stroke="#94a3b8" stroke-opacity="0.20" stroke-width="0.95" stroke-dasharray="2 5" />
+      <circle cx="0" cy="0" r="2.5" fill="none" stroke="#94a3b8" stroke-opacity="0.38" stroke-width="1" />
+      <path d="M -172 0 A 172 50 0 0 1 172 0" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1.2" />
+      <path d="M -166.9 12.1 A 172 50 0 0 1 -171.9 -1.7" fill="none" stroke="#2DD4BF" stroke-opacity="0.26" stroke-width="1.15" stroke-linecap="round" />
+      <circle cx="-171.9" cy="-1.7" r="3.3" fill="#2DD4BF" fill-opacity="0.78" />
+      <path d="M -154.6 -21.9 A 172 50 0 0 1 -127.8 -33.5" fill="none" stroke="#34D399" stroke-opacity="0.26" stroke-width="1.15" stroke-linecap="round" />
+      <circle cx="-127.8" cy="-33.5" r="3.3" fill="#34D399" fill-opacity="0.78" />
+      <path d="M -70.1 -45.7 A 172 50 0 0 1 -23.9 -49.5" fill="none" stroke="#A78BFA" stroke-opacity="0.26" stroke-width="1.15" stroke-linecap="round" />
+      <circle cx="-23.9" cy="-49.5" r="3.3" fill="#A78BFA" fill-opacity="0.78" />
+      <path d="M 47.3 -48.1 A 172 50 0 0 1 91.1 -42.4" fill="none" stroke="#60A5FA" stroke-opacity="0.26" stroke-width="1.15" stroke-linecap="round" />
+      <circle cx="91.1" cy="-42.4" r="3.3" fill="#60A5FA" fill-opacity="0.78" />
+      <path d="M 142.5 -28.0 A 172 50 0 0 1 163.6 -15.5" fill="none" stroke="#F472B6" stroke-opacity="0.26" stroke-width="1.15" stroke-linecap="round" />
+      <circle cx="163.6" cy="-15.5" r="3.3" fill="#F472B6" fill-opacity="0.78" />
+      <ellipse cx="159.5" cy="18.7" rx="18" ry="5.23" fill="none" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.25" />
+      <ellipse cx="159.5" cy="18.7" rx="38" ry="11.05" fill="none" stroke="#fbbf24" stroke-opacity="0.34" stroke-width="1.15" />
+      <ellipse cx="159.5" cy="18.7" rx="66" ry="19.19" fill="none" stroke="#a78bfa" stroke-opacity="0.22" stroke-width="1.0" />
+      <ellipse cx="159.5" cy="18.7" rx="102" ry="29.65" fill="none" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="0.9" />
+    </g>
+
+    <path d="M 482 230 C 604 220, 732 196, 790 156 C 808 142, 816 128, 820.6 118.0" fill="none" stroke="url(#ms-rise)" stroke-width="2.1" stroke-linecap="round" />
+
+    <g transform="translate(660, 116) rotate(-6)">
+      <path d="M -172 0 A 172 50 0 0 0 172 0" fill="none" stroke="#38bdf8" stroke-opacity="0.48" stroke-width="1.4" />
+      <path d="M 12.1 49.9 A 172 50 0 0 1 -35.8 48.9" fill="none" stroke="#22D3EE" stroke-opacity="0.34" stroke-width="1.25" stroke-linecap="round" />
+      <circle cx="-35.8" cy="48.9" r="4.2" fill="#22D3EE" fill-opacity="0.96" />
+      <path d="M -101.0 40.5 A 172 50 0 0 1 -135.5 30.8" fill="none" stroke="#38BDF8" stroke-opacity="0.34" stroke-width="1.25" stroke-linecap="round" />
+      <circle cx="-135.5" cy="30.8" r="4.2" fill="#38BDF8" fill-opacity="0.96" />
+      <path d="M 171.1 5.2 A 172 50 0 0 1 159.5 18.7" fill="none" stroke="#FBBF24" stroke-opacity="0.68" stroke-width="1.85" stroke-linecap="round" />
+      <circle cx="159.5" cy="18.7" r="9.5" fill="#fbbf24" fill-opacity="0.20" />
+      <circle cx="159.5" cy="18.7" r="5.4" fill="url(#ms-focus)" />
+      <path d="M 119.6 35.9 A 172 50 0 0 1 80.7 44.1" fill="none" stroke="#FB7185" stroke-opacity="0.34" stroke-width="1.25" stroke-linecap="round" />
+      <circle cx="80.7" cy="44.1" r="4.2" fill="#FB7185" fill-opacity="0.96" />
+    </g>
+
+    <g transform="translate(62, 76) scale(1.12)">
+      <line x1="-2" y1="41" x2="72" y2="41" stroke="#38bdf8" stroke-opacity="0.40" stroke-width="1.8" stroke-linecap="round" />
+      <path d="M 5 66 C 8 42, 13 21, 19.5 21 C 26 21, 28.5 57, 35 57 C 41.5 57, 45 13, 52 13 C 59 13, 63 40, 67 66" fill="none" stroke="#38bdf8" stroke-opacity="0.40" stroke-width="6.8" stroke-linecap="round" mask="url(#ms-mcut)" />
+      <path d="M 5 66 C 8 42, 13 21, 19.5 21 C 26 21, 28.5 57, 35 57 C 41.5 57, 45 13, 52 13 C 59 13, 63 40, 67 66" fill="none" stroke="url(#ms-mgrad)" stroke-width="6.8" stroke-linecap="round" clip-path="url(#ms-mabove)" mask="url(#ms-mcut)" />
+      <circle cx="52" cy="13" r="5.3" fill="url(#ms-mnode)" />
+      <path d="M 118 25.5 C 115 17.5 109 15 100.5 15 C 89.5 15, 83 20.5, 83 28 C 83 36, 90 38.5, 102 41 C 114 43.5, 121 46.5, 121 54.5 C 121 62, 113.5 66.5, 101.5 66.5 C 91.5 66.5, 85.5 63, 82.5 56" fill="none" stroke="url(#ms-subgrad)" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M 139 33 L 139 52.5 C 139 61.5, 145 66.5, 155 66.5 C 165 66.5, 172 60.5, 172 51.5 M 172 33 L 172 66" fill="none" stroke="url(#ms-subgrad)" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M 191 14 L 191 66 M 191 45 C 191 37, 198 32.5, 209 32.5 C 220.5 32.5, 228 39.5, 228 49.5 C 228 59.5, 220.5 66.5, 209 66.5 C 198 66.5, 191 62, 191 54" fill="none" stroke="url(#ms-subgrad)" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round" />
+    </g>
+    <text x="66" y="179" fill="#94a3b8" fill-opacity="0.76" font-size="12" font-weight="500" letter-spacing="5.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">MINDSUBSTRATA</text>
+  </g>
+
+  <rect x="0.5" y="0.5" width="959" height="263" rx="19.5" fill="none" stroke="#0f172a" stroke-opacity="0.55" stroke-width="1" />
+  <rect x="1.25" y="1.25" width="957.5" height="261.5" rx="18.75" fill="none" stroke="url(#ms-rim)" stroke-width="1.1" />
+</svg>
