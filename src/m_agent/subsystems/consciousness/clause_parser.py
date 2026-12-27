@@ -9,17 +9,27 @@ _ATTR_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))')
 _SENTENCE_END_RE = re.compile(r"[^。！？!?\n]*[。！？!?\n]")
 
 
-def _parse_attrs(raw: str) -> tuple[bool, str | None]:
+def _parse_attrs(raw: str) -> tuple[bool, str | None, str | None, str | None]:
     is_open = False
     tool: str | None = None
+    channel: str | None = None
+    emotion: str | None = None
     for m in _ATTR_RE.finditer(raw):
         key = m.group(1).lower()
-        val = (m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4) or "")).strip()
+        val = (
+            m.group(2)
+            if m.group(2) is not None
+            else (m.group(3) if m.group(3) is not None else m.group(4) or "")
+        ).strip()
         if key == "open":
             is_open = val.lower() in {"1", "true", "yes"}
         elif key == "tool" and val:
             tool = val.strip().lower()
-    return is_open, tool
+        elif key == "channel" and val:
+            channel = val.strip().lower()
+        elif key == "emotion" and val:
+            emotion = val.strip().lower()
+    return is_open, tool, channel, emotion
 
 
 @dataclass(frozen=True)
@@ -30,6 +40,8 @@ class Clause:
     text: str
     is_open: bool = False
     tool: str | None = None
+    channel: str | None = None
+    emotion: str | None = None
 
 
 class ClauseParser:
@@ -38,7 +50,7 @@ class ClauseParser:
     def __init__(self) -> None:
         self._buf: str = ""
         self._in_tag: str | None = None
-        self._attrs: tuple[bool, str | None] = (False, None)
+        self._attrs: tuple[bool, str | None, str | None, str | None] = (False, None, None, None)
         self._body: list[str] = []
 
     def feed(self, chunk: str) -> list[Clause]:
@@ -64,16 +76,16 @@ class ClauseParser:
                         self._buf = ""
                         text = "".join(self._body).strip()
                         if text or (self._in_tag == "volition" and self._attrs[1]):
-                            is_open, tool = self._attrs
-                            out.append(Clause(self._in_tag, text, is_open, tool))
+                            is_open, tool, channel, emotion = self._attrs
+                            out.append(Clause(self._in_tag, text, is_open, tool, channel, emotion))
                         self._reset_tag()
                     break
                 self._body.append(self._buf[:idx])
                 self._buf = self._buf[idx + len(close_token) :]
                 text = "".join(self._body).strip()
                 if text or (self._in_tag == "volition" and self._attrs[1]):
-                    is_open, tool = self._attrs
-                    out.append(Clause(self._in_tag, text, is_open, tool))
+                    is_open, tool, channel, emotion = self._attrs
+                    out.append(Clause(self._in_tag, text, is_open, tool, channel, emotion))
                 self._reset_tag()
                 continue
 
@@ -111,7 +123,8 @@ class ClauseParser:
             self._buf = self._buf[m.end() :]
             if self_closing:
                 if tag == "volition" and attrs[1]:
-                    out.append(Clause("volition", "", attrs[0], attrs[1]))
+                    is_open, tool, channel, emotion = attrs
+                    out.append(Clause("volition", "", is_open, tool, channel, emotion))
                 continue
             self._in_tag = tag
             self._attrs = attrs
@@ -136,5 +149,5 @@ class ClauseParser:
 
     def _reset_tag(self) -> None:
         self._in_tag = None
-        self._attrs = (False, None)
+        self._attrs = (False, None, None, None)
         self._body = []

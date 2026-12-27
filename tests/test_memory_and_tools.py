@@ -90,7 +90,7 @@ def test_clause_parser_and_action_tool_routing() -> None:
         "<thought>（默念）工具报错了。</thought>",
         "<volition>你好</volition>",
     ])
-    consciousness = ConsciousnessSubsystem(backend)
+    consciousness = ConsciousnessSubsystem(backend, startup_latency_ms=0)
     sink_events: list[tuple[str, dict]] = []
 
     def _sink(text: str, meta: dict) -> None:
@@ -134,7 +134,7 @@ def test_clause_parser_and_action_tool_routing() -> None:
 
     clock.advance_to(360_000)
     sensory.ingest("正常打个招呼", channel="dialog")
-    clock.run_for(500)
+    clock.run_for(1500)
 
     efference = [
         r for r in container.trace.records
@@ -161,7 +161,7 @@ def test_episode_buffer_gating_and_max_window_flush() -> None:
     sensory_sil = SensorySubsystem()
     store_sil = KeywordMemoryStore()
     archive_sil = InMemoryArchiveStore()
-    memory_sil = MemorySubsystem(store_sil, archive=archive_sil)
+    memory_sil = MemorySubsystem(store_sil, archive=archive_sil, episode_gap_ms=15_000)
     cons_sil = ConsciousnessSubsystem(_ScriptedBackend(["<thought>（默念）随便打个招呼，不用回。</thought>"]))
     UnconsciousContainer(clock_sil, [sensory_sil, cons_sil, memory_sil])
 
@@ -175,7 +175,7 @@ def test_episode_buffer_gating_and_max_window_flush() -> None:
     sensory1 = SensorySubsystem()
     store1 = KeywordMemoryStore()
     archive1 = InMemoryArchiveStore()
-    memory1 = MemorySubsystem(store1, archive=archive1)
+    memory1 = MemorySubsystem(store1, archive=archive1, episode_gap_ms=15_000)
     cons1 = ConsciousnessSubsystem(_ScriptedBackend(["<thought>（默念）窗外风声跟我没关系。</thought>"]))
     UnconsciousContainer(clock1, [sensory1, cons1, memory1])
 
@@ -190,7 +190,7 @@ def test_episode_buffer_gating_and_max_window_flush() -> None:
     sensory2 = SensorySubsystem()
     store2 = KeywordMemoryStore()
     archive2 = InMemoryArchiveStore()
-    memory2 = MemorySubsystem(store2, archive=archive2)
+    memory2 = MemorySubsystem(store2, archive=archive2, episode_gap_ms=15_000)
     cons2 = ConsciousnessSubsystem(_ScriptedBackend(['<thought open="1">（默念）咦，这个声音挺奇怪？</thought>']))
     UnconsciousContainer(clock2, [sensory2, cons2, memory2])
 
@@ -416,7 +416,7 @@ def test_email_tool_inflight_efference_and_final_volition_speaks() -> None:
     sensory = SensorySubsystem()
     archive = InMemoryArchiveStore()
     memory = MemorySubsystem(KeywordMemoryStore(), archive=archive)
-    cons = ConsciousnessSubsystem(_EmailBackend())
+    cons = ConsciousnessSubsystem(_EmailBackend(), startup_latency_ms=0)
     action = ActionSubsystem(
         tool_result_sink=lambda tn, rt, m: sensory.ingest(
             f"（工具返回 · {tn}）{rt}",
@@ -538,7 +538,7 @@ def test_clock_tool_formatting_timezones_and_closed_loop(tmp_path: Path) -> None
         '<thought>看看时间。</thought><volition tool="clock" />',
         "<thought>知道了。</thought><volition>现在是2026年12月26日星期六13:50:05。</volition>",
     ])
-    cons = ConsciousnessSubsystem(backend)
+    cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
     action = ActionSubsystem(
         tool_result_sink=lambda tn, rt, m: sensory.ingest(
             f"（工具返回 · {tn}）{rt}",

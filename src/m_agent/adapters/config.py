@@ -1,6 +1,7 @@
 """Local configuration loader for optional LLM, Embedding, and Gmail endpoints."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import math
@@ -136,9 +137,79 @@ class GmailConfig:
             raise ValueError("Gmail auth_timeout must be in [1, 600] seconds")
 
 
+def _split_id_list(raw: str) -> tuple[str, ...]:
+    items: list[str] = []
+    for tok in re.split(r"[\s,，]+", str(raw or "").strip()):
+        clean = tok.strip()
+        if clean and clean not in items:
+            items.append(clean)
+    return tuple(items)
+
+
+def load_env_values(
+    path: str | Path = ".env",
+    *,
+    profile_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Load config with precedence: os.environ > profile_dir/.env > base path (.env).
+
+    Blank placeholder entries in higher layers never wipe out non-empty base values.
+    """
+    base_path = Path(path)
+    values: dict[str, str] = read_env(base_path) if base_path.is_file() else {}
+
+    if profile_dir is not None:
+        prof_env = Path(profile_dir) / ".env"
+        same_file = base_path.is_file() and prof_env.is_file() and prof_env.resolve() == base_path.resolve()
+        if prof_env.is_file() and not same_file:
+            for k, v in read_env(prof_env).items():
+                if v != "" or k not in values:
+                    values[k] = v
+
+    for k, v in os.environ.items():
+        if k.startswith("M_AGENT_"):
+            if v != "" or k not in values:
+                values[k] = v
+    return values
+
+
+@dataclass(frozen=True)
+class QQShellConfig:
+    """OneBot v11 (NapCatQQ / Lagrange / LLOneBot) peripheral shell settings."""
+
+    ws_url: str = "ws://127.0.0.1:3001"
+    token: str = field(default="", repr=False)
+    primary_user: str = ""
+    allowed_users: tuple[str, ...] = ()
+    allowed_groups: tuple[str, ...] = ()
+    gateway_url: str = "ws://127.0.0.1:8765/ws/shell"
+    channel: str = "im_qq"
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, str]) -> QQShellConfig:
+        ws_url = values.get("M_AGENT_QQ_WS_URL", "").strip() or "ws://127.0.0.1:3001"
+        token = values.get("M_AGENT_QQ_TOKEN", "").strip()
+        primary = values.get("M_AGENT_QQ_PRIMARY_USER", "").strip()
+        users_list = list(_split_id_list(values.get("M_AGENT_QQ_ALLOWED_USERS", "")))
+        if primary and primary not in users_list:
+            users_list.insert(0, primary)
+        groups = _split_id_list(values.get("M_AGENT_QQ_ALLOWED_GROUPS", ""))
+        gw_url = values.get("M_AGENT_QQ_GATEWAY_URL", "").strip() or "ws://127.0.0.1:8765/ws/shell"
+        channel = values.get("M_AGENT_QQ_CHANNEL", "").strip().lower() or "im_qq"
+        return cls(
+            ws_url=ws_url,
+            token=token,
+            primary_user=primary,
+            allowed_users=tuple(users_list),
+            allowed_groups=groups,
+            gateway_url=gw_url,
+            channel=channel,
+        )
+
+
 @dataclass(frozen=True)
 class LabConfig:
-    """Optional real-model and Gmail configuration; missing entries degrade cleanly to None."""
+    """Optional real-model, Gmail, and shell configuration; missing entries degrade cleanly."""
 
     llm: Endpoint | None = None
     embedding: Endpoint | None = None
@@ -147,15 +218,20 @@ class LabConfig:
     gmail_credentials_path: str | None = None
     gmail_proxy: str | None = None
     gmail_token_path: str | None = None
+    qq: QQShellConfig = field(default_factory=QQShellConfig)
 
     def __post_init__(self) -> None:
         if type(self.embedding_dimensions) is not int or not 1 <= self.embedding_dimensions <= 4096:
             raise ValueError("Embedding dimensions must be an integer in 1..4096")
 
     @classmethod
-    def load(cls, path: str | Path = ".env") -> LabConfig:
-        values = read_env(path) if Path(path).is_file() else {}
-        values.update({k: v for k, v in os.environ.items() if k.startswith("M_AGENT_")})
+    def load(
+        cls,
+        path: str | Path = ".env",
+        *,
+        profile_dir: str | Path | None = None,
+    ) -> LabConfig:
+        values = load_env_values(path, profile_dir=profile_dir)
 
         def _optional_endpoint(prefix: str, default_timeout: float) -> Endpoint | None:
             base_url = values.get(prefix + "_BASE_URL", "").strip()
@@ -219,6 +295,7 @@ class LabConfig:
             gmail_credentials_path=gmail_creds_path,
             gmail_proxy=gmail_proxy,
             gmail_token_path=gmail_token_path,
+            qq=QQShellConfig.from_values(values),
         )
 
     def public(self) -> dict[str, object]:
@@ -234,4 +311,11 @@ class LabConfig:
                 else None
             ),
             "gmail": {"configured": self.gmail is not None},
+            "qq": {
+                "ws_url": self.qq.ws_url,
+                "primary_user": self.qq.primary_user,
+                "allowed_users_count": len(self.qq.allowed_users),
+                "allowed_groups_count": len(self.qq.allowed_groups),
+                "channel": self.qq.channel,
+            },
         }

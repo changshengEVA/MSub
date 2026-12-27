@@ -226,6 +226,7 @@ class SqliteMarkdownArchiveStore:
         kind: str,
         summary: str,
         detail: str,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         if self._markdown_dir is None:
             return
@@ -233,14 +234,22 @@ class SqliteMarkdownArchiveStore:
         day, stamp = _format_sim_time(created_ms)
         md_path = self._markdown_dir / f"sim-day-{day:03d}.md"
         is_new = not md_path.exists()
+        m = meta or {}
+        ch = str(m.get("channel") or "").strip()
+        ents = [str(e).strip() for e in (m.get("entities") or ()) if str(e).strip()]
+        header_extra = f" · `{ch}`" if ch else ""
         with md_path.open("a", encoding="utf-8") as fh:
             if is_new:
                 fh.write(f"# M-Agent Archive · Day {day}\n\n")
-            fh.write(f"## [{archive_id}] {stamp} · {kind}\n\n")
+            fh.write(f"## [{archive_id}] {stamp} · {kind}{header_extra}\n\n")
             fh.write(f"**摘要**：{summary}\n\n")
+            if ents:
+                fh.write(f"**实体**：{', '.join(ents)}\n\n")
             if detail and detail != summary:
                 for line in detail.splitlines():
-                    fh.write(f"- {line}\n")
+                    clean_line = line.strip()
+                    if clean_line:
+                        fh.write(f"- {clean_line}\n")
                 fh.write("\n")
 
     def _insert_entry(
@@ -280,7 +289,7 @@ class SqliteMarkdownArchiveStore:
         finally:
             conn.close()
 
-        self._append_markdown(aid, int(created_ms), kind, clean_sum, clean_det)
+        self._append_markdown(aid, int(created_ms), kind, clean_sum, clean_det, meta=meta)
         return aid
 
     async def record_episode(

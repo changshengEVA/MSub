@@ -1,28 +1,53 @@
-"""Asynchronous memory subsystem with episode buffering, near-dup merge, decay, and refractory."""
+"""Asynchronous memory subsystem v2: episodic store, entity graph, event consolidation & three-mode recall."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import json
-import math
-import os
-from pathlib import Path
 import re
-from typing import Any, Protocol
+from typing import Any
 
 from m_agent.contracts.clock import CancelHandle, RuntimeContext
 from m_agent.contracts.signals import BroadcastPacket, SignalKind
 from m_agent.subsystems.archive import ArchiveStore
 from m_agent.subsystems.base import BaseSubsystem
+from m_agent.subsystems.memory_consolidator import (
+    ConsolidationResult,
+    DraftEpisodicEvent,
+    EntityUpdate,
+    EpisodeConsolidator,
+    LLMConsolidator,
+    RawEpisodeItem,
+    RuleConsolidator,
+)
+from m_agent.subsystems.memory_episodic import (
+    DEFAULT_STABILITY_MS,
+    MAX_STABILITY_MS,
+    RETENTION_FLOOR,
+    SEEDED_STABILITY_MS,
+    EmbeddingMemoryStore,
+    EpisodicEvent,
+    EpisodicSearchOutcome,
+    KeywordMemoryStore,
+    MemoryHit,
+    MemoryStore,
+    _EMBEDDING_MERGE_THRESHOLD,
+    _KEYWORD_MERGE_THRESHOLD,
+    _bigram_jaccard,
+    _char_bigrams,
+    _cosine,
+    _normalize_text,
+)
+from m_agent.subsystems.memory_graph import EntityKnowledgeGraph
+from m_agent.subsystems.resolution import keyword_relevance
 
-_LEADING_TAG_RE = re.compile(r"^[（(][^）)]{1,12}[）)]\s*")
-_TOOL_WRAP_RE = re.compile(r"^（工具返回\s*·\s*[^）]+）\s*")
-_NON_WORD_RE = re.compile(r"[\s，。！？、；：:\"'“”‘’（）()\[\]{}<>『』,.!?;\\/\-—…·]+")
+_LEADING_TAG_RE = re.compile(r"^[（(][^）)]{1,28}[）)]\s*")
 
-_ENCODE_KINDS = frozenset({
+_RAW_BUFFER_KINDS = frozenset({
     SignalKind.SENSORY_ONSET,
     SignalKind.THOUGHT,
     SignalKind.VOLITION,
-    SignalKind.MEMORY_ECHO,
+    SignalKind.EFFERENCE_COPY,
+    SignalKind.EPISODIC_INTENTION,
 })
 _RETRIEVE_KINDS = frozenset({
     SignalKind.SENSORY_ONSET,
@@ -33,450 +58,152 @@ _RETRIEVE_KINDS = frozenset({
     SignalKind.LONG_TERM_DRIVE,
 })
 
-DEFAULT_STABILITY_MS = 24 * 3_600_000
-SEEDED_STABILITY_MS = 7 * 24 * 3_600_000
-MAX_STABILITY_MS = 30 * 24 * 3_600_000
-RETENTION_FLOOR = 0.05
-_REINFORCE_FACTOR = 1.35
-_KEYWORD_MERGE_THRESHOLD = 0.85
-_EMBEDDING_MERGE_THRESHOLD = 0.88
-
-
-def _normalize_text(text: str) -> str:
-    s = _LEADING_TAG_RE.sub("", text.strip())
-    s = _NON_WORD_RE.sub("", s).lower()
-    return s
-
-
-def _char_bigrams(text: str) -> set[str]:
-    norm = _normalize_text(text)
-    if not norm:
-        return set()
-    if len(norm) == 1:
-        return {norm}
-    return {norm[i : i + 2] for i in range(len(norm) - 1)}
-
-
-def _bigram_jaccard(a: set[str], b: set[str]) -> float:
-    if not a or not b:
-        return 0.0
-    inter = len(a & b)
-    if inter == 0:
-        return 0.0
-    union = len(a | b)
-    return inter / union if union > 0 else 0.0
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for x, y in zip(a, b):
-        dot += x * y
-        na += x * x
-        nb += y * y
-    denom = math.sqrt(na) * math.sqrt(nb)
-    if denom <= 0.0 or not math.isfinite(denom):
-        return 0.0
-    return dot / denom
-
-
-def _init_entry_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
-    m = dict(meta or {})
-    created = m.get("created_ms")
-    if "last_active_ms" not in m and isinstance(created, (int, float)):
-        m["last_active_ms"] = int(created)
-    if "stability_ms" not in m:
-        m["stability_ms"] = float(SEEDED_STABILITY_MS if m.get("seeded", False) else DEFAULT_STABILITY_MS)
-    if "reinforce_count" not in m:
-        m["reinforce_count"] = 1
-    return m
-
-
-def _retention(meta: dict[str, Any], now_ms: int | None) -> float:
-    if now_ms is None:
-        return 1.0
-    last_raw = meta.get("last_active_ms", meta.get("created_ms", now_ms))
-    last_ms = float(last_raw) if isinstance(last_raw, (int, float)) else float(now_ms)
-    stab_default = SEEDED_STABILITY_MS if meta.get("seeded", False) else DEFAULT_STABILITY_MS
-    stab_raw = meta.get("stability_ms", stab_default)
-    stab = float(stab_raw) if isinstance(stab_raw, (int, float)) else float(stab_default)
-    if stab <= 0.0:
-        return 0.0
-    dt = max(0.0, float(now_ms) - last_ms)
-    return math.exp(-dt / stab)
-
-
-def _reinforce_meta(existing: dict[str, Any], incoming: dict[str, Any] | None = None, *, now_ms: int | None = None) -> None:
-    inc = incoming or {}
-    if now_ms is not None:
-        existing["last_active_ms"] = int(now_ms)
-    elif isinstance(inc.get("created_ms"), (int, float)):
-        cur_last = existing.get("last_active_ms")
-        inc_ms = int(inc["created_ms"])
-        existing["last_active_ms"] = max(int(cur_last), inc_ms) if isinstance(cur_last, (int, float)) else inc_ms
-
-    stab_default = SEEDED_STABILITY_MS if existing.get("seeded", False) else DEFAULT_STABILITY_MS
-    cur_stab = float(existing.get("stability_ms", stab_default))
-    existing["stability_ms"] = float(min(MAX_STABILITY_MS, max(1.0, cur_stab) * _REINFORCE_FACTOR))
-    existing["reinforce_count"] = int(existing.get("reinforce_count", 1)) + 1
-
-    if inc.get("seeded"):
-        existing["seeded"] = True
-    if inc.get("archive_id") and not existing.get("archive_id"):
-        existing["archive_id"] = inc["archive_id"]
-    if inc.get("source_signal_ids"):
-        merged_ids = list(dict.fromkeys([*existing.get("source_signal_ids", ()), *inc["source_signal_ids"]]))
-        existing["source_signal_ids"] = merged_ids[-16:]
+_COMPLEMENT_OVERLAP_THRESHOLD = 0.72
+_REINFORCE_RELEVANCE_THRESHOLD = 0.22
+_MARGIN_POOL_MIN = 4
+_DEFAULT_ENTITY_COOLDOWN_MS = 10 * 60_000
+_DEFAULT_REINFORCE_WINDOW_MS = 60_000
+_DEFAULT_SETTLE_MS = 30_000
+_DEFAULT_MAX_EVENTS = 24
+_DEFAULT_MAX_MS = 120_000
 
 
 @dataclass(frozen=True)
-class _EpisodeEvent:
-    timestamp_ms: int
-    signal_id: str
-    kind: SignalKind
-    text: str
-    urgency_u: float
-    is_unclosed: bool
-
-
-@dataclass(frozen=True)
-class MemoryHit:
-    """Single retrieved memory entry with similarity score."""
-
+class _PendingReinforcement:
     entry_id: str
-    text: str
-    score: float
-    meta: dict[str, Any]
+    fact: str
+    entity_ids: tuple[str, ...]
+    echo_signal_id: str
+    emitted_ms: int
 
 
-class MemoryStore(Protocol):
-    """Storage backend protocol for asynchronous memory retrieval."""
-
-    default_threshold: float
-
-    async def add(self, text: str, meta: dict[str, Any] | None = None) -> str: ...
-
-    async def search(self, text: str, k: int = 5) -> list[MemoryHit]: ...
-
-
-class KeywordMemoryStore:
-    """Deterministic char-bigram Jaccard store (zero real I/O, VirtualClock-safe)."""
-
-    default_threshold: float = 0.25
-
-    def __init__(self, *, merge_threshold: float = _KEYWORD_MERGE_THRESHOLD) -> None:
-        self._seq: int = 0
-        self._merge_threshold = float(merge_threshold)
-        self._entries: list[tuple[str, str, set[str], dict[str, Any]]] = []
-
-    def known_texts(self) -> set[str]:
-        return {text for _, text, _, _ in self._entries}
-
-    def touch(self, entry_id: str, now_ms: int) -> None:
-        for _eid, _text, _grams, meta in self._entries:
-            if _eid == entry_id:
-                _reinforce_meta(meta, now_ms=now_ms)
-                return
-
-    async def add(self, text: str, meta: dict[str, Any] | None = None) -> str:
-        clean = str(text).strip()
-        norm = _normalize_text(clean)
-        grams = _char_bigrams(clean)
-        m = _init_entry_meta(meta)
-
-        best_idx = -1
-        best_sim = -1.0
-        for idx, (_eid, entry_text, e_grams, _emeta) in enumerate(self._entries):
-            if norm and _normalize_text(entry_text) == norm:
-                best_idx = idx
-                best_sim = 1.0
-                break
-            sim = _bigram_jaccard(grams, e_grams)
-            if sim > best_sim:
-                best_sim = sim
-                best_idx = idx
-
-        if best_idx >= 0 and best_sim >= self._merge_threshold:
-            eid, _etext, _egrams, emeta = self._entries[best_idx]
-            _reinforce_meta(emeta, m)
-            return eid
-
-        self._seq += 1
-        eid = f"mem:{self._seq}"
-        self._entries.append((eid, clean, grams, m))
-        return eid
-
-    async def search(self, text: str, k: int = 5, *, now_ms: int | None = None) -> list[MemoryHit]:
-        if now_ms is not None and self._entries:
-            self._entries = [
-                row
-                for row in self._entries
-                if row[3].get("seeded", False) or _retention(row[3], now_ms) >= RETENTION_FLOOR
-            ]
-        q_grams = _char_bigrams(text)
-        if not q_grams:
-            return []
-        hits: list[MemoryHit] = []
-        for eid, entry_text, e_grams, meta in self._entries:
-            score = _bigram_jaccard(q_grams, e_grams)
-            if score <= 0.0:
-                continue
-            hits.append(MemoryHit(entry_id=eid, text=entry_text, score=score, meta=dict(meta)))
-        hits.sort(key=lambda h: (-h.score, h.entry_id))
-        return hits[: max(1, int(k))]
+def _format_past_age(dt_ms: int) -> str:
+    if dt_ms < 60_000:
+        return "刚刚"
+    if dt_ms < 3_600_000:
+        return f"约{max(1, dt_ms // 60_000)}分钟前"
+    if dt_ms < 86_400_000:
+        return f"约{max(1, dt_ms // 3_600_000)}小时前"
+    return f"约{max(1, dt_ms // 86_400_000)}天前"
 
 
-class EmbeddingMemoryStore:
-    """Vector memory store backed by an EmbeddingClient with JSONL persistence."""
-
-    default_threshold: float = 0.55
-
-    def __init__(
-        self,
-        client: Any,
-        path: str | Path = "data/memory/entries.jsonl",
-        *,
-        merge_threshold: float = _EMBEDDING_MERGE_THRESHOLD,
-    ) -> None:
-        self._client = client
-        self._path = Path(path)
-        self._merge_threshold = float(merge_threshold)
-        self._seq: int = 0
-        self._entries: list[tuple[str, str, list[float], dict[str, Any]]] = []
-        self._query_cache: dict[str, list[float]] = {}
-        self._load()
-
-    def known_texts(self) -> set[str]:
-        return {text for _, text, _, _ in self._entries}
-
-    def touch(self, entry_id: str, now_ms: int) -> None:
-        for eid, _text, _vec, meta in self._entries:
-            if eid == entry_id:
-                _reinforce_meta(meta, now_ms=now_ms)
-                self._rewrite_disk()
-                return
-
-    @staticmethod
-    def _public_meta(meta: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in meta.items() if not str(k).startswith("_")}
-
-    def _load(self) -> None:
-        if not self._path.is_file():
-            return
-        with self._path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                eid = str(row.get("entry_id", ""))
-                text = str(row.get("text", ""))
-                vec = row.get("embedding")
-                raw_meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
-                if eid and text and isinstance(vec, list):
-                    loaded_meta = _init_entry_meta(raw_meta)
-                    loaded_meta["_preloaded"] = True
-                    self._entries.append((eid, text, [float(v) for v in vec], loaded_meta))
-                    m = re.search(r"(\d+)$", eid)
-                    if m:
-                        self._seq = max(self._seq, int(m.group(1)))
-
-    def _append_disk(self, eid: str, text: str, vec: list[float], meta: dict[str, Any]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._path.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {"entry_id": eid, "text": text, "embedding": vec, "meta": self._public_meta(meta)},
-                    ensure_ascii=False,
-                    allow_nan=False,
-                )
-                + "\n"
-            )
-
-    def _rewrite_disk(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_suffix(self._path.suffix + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            for eid, text, vec, meta in self._entries:
-                fh.write(
-                    json.dumps(
-                        {"entry_id": eid, "text": text, "embedding": vec, "meta": self._public_meta(meta)},
-                        ensure_ascii=False,
-                        allow_nan=False,
-                    )
-                    + "\n"
-                )
-        os.replace(tmp_path, self._path)
-
-    async def _embed_one(self, text: str) -> list[float]:
-        cached = self._query_cache.get(text)
-        if cached is not None:
-            return cached
-        vectors = await self._client.embed([text])
-        vec = [float(v) for v in vectors[0]]
-        if len(self._query_cache) > 256:
-            self._query_cache.pop(next(iter(self._query_cache)))
-        self._query_cache[text] = vec
-        return vec
-
-    async def add(self, text: str, meta: dict[str, Any] | None = None) -> str:
-        clean = str(text).strip()
-        vec = await self._embed_one(clean)
-        m = _init_entry_meta(meta)
-
-        best_idx = -1
-        best_sim = -1.0
-        for idx, (_eid, _etext, e_vec, _emeta) in enumerate(self._entries):
-            if len(e_vec) != len(vec):
-                continue
-            sim = _cosine(vec, e_vec)
-            if sim > best_sim:
-                best_sim = sim
-                best_idx = idx
-
-        if best_idx >= 0 and best_sim >= self._merge_threshold:
-            eid, _etext, _evec, emeta = self._entries[best_idx]
-            _reinforce_meta(emeta, m)
-            self._rewrite_disk()
-            return eid
-
-        self._seq += 1
-        eid = f"emb:{self._seq}"
-        self._entries.append((eid, clean, vec, m))
-        self._append_disk(eid, clean, vec, m)
-        return eid
-
-    async def search(self, text: str, k: int = 5, *, now_ms: int | None = None) -> list[MemoryHit]:
-        if now_ms is not None and self._entries:
-            before = len(self._entries)
-            self._entries = [
-                row
-                for row in self._entries
-                if row[3].get("seeded", False) or _retention(row[3], now_ms) >= RETENTION_FLOOR
-            ]
-            if len(self._entries) != before:
-                self._rewrite_disk()
-        if not self._entries:
-            return []
-        clean = str(text).strip()
-        if not clean:
-            return []
-        q_vec = await self._embed_one(clean)
-        hits: list[MemoryHit] = []
-        for eid, entry_text, e_vec, meta in self._entries:
-            if len(e_vec) != len(q_vec):
-                continue
-            score = _cosine(q_vec, e_vec)
-            hits.append(MemoryHit(entry_id=eid, text=entry_text, score=score, meta=dict(meta)))
-        hits.sort(key=lambda h: (-h.score, h.entry_id))
-        return hits[: max(1, int(k))]
-
-
-def _synthesize_gist(items: list[_EpisodeEvent], limit: int = 240) -> str:
-    unique: list[str] = []
-    seen: set[str] = set()
-    for ev in items:
-        s = ev.text.strip()
-        if not s or s in seen:
-            continue
-        seen.add(s)
-        unique.append(s)
-    if not unique:
+def _format_channel_label(channel: str) -> str:
+    ch = str(channel or "").strip().lower()
+    if not ch:
         return ""
-    gist = unique[0] if len(unique) == 1 else " | ".join(unique)
-    if len(gist) > limit:
-        return gist[: limit - 1] + "…"
-    return gist
+    if ch.startswith("im_qq_g"):
+        return "QQ群"
+    if ch.startswith("im_qq"):
+        return "QQ私聊"
+    if ch == "chat_desktop" or ch.startswith("chat_"):
+        return "桌面私聊"
+    if ch.startswith("avatar_"):
+        return "虚拟形象"
+    if ch == "dialog":
+        return "对话"
+    if ch == "tool":
+        return "工具"
+    if ch == "work":
+        return "工作区"
+    if ch == "env":
+        return "环境"
+    return ch
 
 
-def _extract_episode_impressions(
-    items: list[_EpisodeEvent],
-    *,
-    max_items: int = 20,
-    limit: int = 240,
-) -> list[str]:
-    """Preserve per-line impressions for multi-line perceptions while keeping single-line episodes as one gist."""
-    if not any("\n" in ev.text for ev in items):
-        gist = _synthesize_gist(items, limit=limit)
-        return [gist] if gist else []
-
-    out: list[str] = []
-    seen: set[str] = set()
-    single_line_events: list[_EpisodeEvent] = []
-
-    def _add(text: str) -> None:
-        clean = text.strip()
-        if not clean:
-            return
-        if len(clean) > limit:
-            clean = clean[: limit - 1] + "…"
-        if clean not in seen and len(out) < max_items:
-            seen.add(clean)
-            out.append(clean)
-
-    for ev in items:
-        if "\n" in ev.text:
-            for idx, raw_line in enumerate(ev.text.splitlines()):
-                line = raw_line.strip()
-                if idx == 0:
-                    line = _TOOL_WRAP_RE.sub("", line).strip()
-                if len(line) < 6:
-                    continue
-                _add(line)
-        else:
-            single_line_events.append(ev)
-
-    if single_line_events and len(out) < max_items:
-        _add(_synthesize_gist(single_line_events, limit=limit))
-
-    return out
+def _format_memory_echo(fact: str, event: EpisodicEvent | None, emit_now: int) -> str:
+    parts: list[str] = []
+    if event is not None and event.created_ms >= 0 and emit_now > event.created_ms:
+        parts.append(_format_past_age(emit_now - event.created_ms))
+    if event is not None and event.channel:
+        ch_lbl = _format_channel_label(event.channel)
+        if ch_lbl:
+            parts.append(ch_lbl)
+    if parts:
+        return f"（记忆回声 · {' · '.join(parts)}）{fact}"
+    return f"（记忆回声）{fact}"
 
 
 class MemorySubsystem(BaseSubsystem):
-    """Autonomous memory encoder (episode-buffered & gated) and async associative retriever."""
+    """Long-term associative memory: episodic store + entity graph + event consolidation + three-mode recall."""
 
     def __init__(
         self,
         store: MemoryStore,
         *,
+        graph: EntityKnowledgeGraph | None = None,
+        consolidator: EpisodeConsolidator | None = None,
         archive: ArchiveStore | None = None,
         refractory_ms: int = 30 * 60_000,
         recent_exclusion_ms: int = 60_000,
         min_latency_ms: int = 800,
-        episode_gap_ms: int = 15_000,
-        episode_max_ms: int = 45_000,
+        episode_gap_ms: int | None = None,
+        episode_settle_ms: int = _DEFAULT_SETTLE_MS,
+        episode_max_ms: int = _DEFAULT_MAX_MS,
+        episode_max_events: int = _DEFAULT_MAX_EVENTS,
         min_encode_urgency: float = 0.75,
         threshold: float | None = None,
+        min_margin: float | None = None,
+        entity_mention_cooldown_ms: int = _DEFAULT_ENTITY_COOLDOWN_MS,
+        reinforcement_window_ms: int = _DEFAULT_REINFORCE_WINDOW_MS,
         name: str = "memory",
     ) -> None:
         super().__init__(name)
         self.store = store
+        self.graph: EntityKnowledgeGraph = graph if graph is not None else EntityKnowledgeGraph()
+        self.consolidator: EpisodeConsolidator = (
+            consolidator if consolidator is not None else RuleConsolidator()
+        )
         self.archive = archive
         self.refractory_ms = int(refractory_ms)
         self.recent_exclusion_ms = int(recent_exclusion_ms)
         self.min_latency_ms = int(min_latency_ms)
-        self.episode_gap_ms = max(0, int(episode_gap_ms))
+        eff_settle = episode_settle_ms if episode_gap_ms is None else episode_gap_ms
+        self.episode_gap_ms = max(0, int(eff_settle))
+        self.episode_settle_ms = self.episode_gap_ms
         self.episode_max_ms = max(1, int(episode_max_ms))
+        self.episode_max_events = max(1, int(episode_max_events))
         self.min_encode_urgency = float(min_encode_urgency)
         self.threshold = float(store.default_threshold if threshold is None else threshold)
+        default_margin = float(getattr(store, "default_min_margin", 0.06))
+        self.min_margin = default_margin if min_margin is None else max(0.0, float(min_margin))
+        self.entity_mention_cooldown_ms = max(0, int(entity_mention_cooldown_ms))
+        self.reinforcement_window_ms = max(0, int(reinforcement_window_ms))
 
         known_fn = getattr(store, "known_texts", None)
         self._encoded_texts: set[str] = set(known_fn()) if callable(known_fn) else set()
+        self._recent_facts: list[str] = []
         self._last_recalled_ms: dict[str, int] = {}
-        self._episode_items: list[_EpisodeEvent] = []
+        self._last_entity_echo_ms: dict[str, int] = {}
+        self._pending_reinforcements: list[_PendingReinforcement] = []
+        self._episode_items: list[RawEpisodeItem] = []
         self._episode_start_ms: int | None = None
+        self._episode_active_origin: str = ""
         self._flush_handle: CancelHandle | None = None
 
-    def add_memory(self, text: str, meta: dict[str, Any] | None = None) -> None:
+    def add_memory(
+        self,
+        text: str,
+        meta: dict[str, Any] | None = None,
+        *,
+        channel: str = "",
+        entities: Sequence[str] = (),
+        tone: str = "",
+    ) -> None:
         clean = str(text).strip()
         if not clean:
             return
         now = self.ctx.now_ms()
-        entry_meta = {"created_ms": now, "seeded": True, **(meta or {})}
+        entry_meta: dict[str, Any] = {
+            "created_ms": now,
+            "seeded": True,
+            **(meta or {}),
+        }
+        if channel:
+            entry_meta["channel"] = channel
+        if entities:
+            entry_meta["entities"] = list(entities)
+        if tone:
+            entry_meta["tone"] = tone
         self._encoded_texts.add(clean)
 
         async def _store() -> None:
@@ -484,11 +211,23 @@ class MemorySubsystem(BaseSubsystem):
 
         self.ctx.spawn(_store())
 
-    async def _search_store(self, query: str, *, k: int = 5, now_ms: int | None = None) -> list[MemoryHit]:
+    async def _search_with_stats(
+        self,
+        query: str,
+        *,
+        k: int = 5,
+        now_ms: int | None = None,
+        entity_ids: Sequence[str] = (),
+    ) -> EpisodicSearchOutcome:
+        fn = getattr(self.store, "search_with_stats", None)
+        if callable(fn):
+            return await fn(query, k=k, now_ms=now_ms, entity_ids=entity_ids)
         try:
-            return await self.store.search(query, k=k, now_ms=now_ms)  # type: ignore[call-arg]
+            hits = await self.store.search(query, k=k, now_ms=now_ms)  # type: ignore[call-arg]
         except TypeError:
-            return await self.store.search(query, k=k)
+            hits = await self.store.search(query, k=k)
+        top1 = hits[0].score if hits else 0.0
+        return EpisodicSearchOutcome(hits=hits, pool_size=len(hits), top1_score=top1, background_median=0.0, margin=top1)
 
     def _is_eligible(self, hit: MemoryHit, focus_id: str, now_ms: int) -> bool:
         if hit.score < self.threshold:
@@ -521,252 +260,630 @@ class MemorySubsystem(BaseSubsystem):
         self._flush_handle = None
         self._flush_episode()
 
+    def _apply_entity_updates(
+        self,
+        updates: Sequence[EntityUpdate],
+        evidence_ids: Sequence[str],
+        now_ms: int,
+    ) -> None:
+        if not updates or not evidence_ids:
+            return
+        for up in updates:
+            try:
+                self.graph.upsert_entity(
+                    up.entity_id,
+                    up.canonical_name,
+                    up.entity_type,
+                    aliases=up.aliases,
+                    trust_tier=up.trust_tier,
+                    confidence=up.confidence,
+                    now_ms=now_ms,
+                )
+                if up.attr_key and up.attr_value:
+                    self.graph.set_attribute(
+                        up.entity_id,
+                        up.attr_key,
+                        up.attr_value,
+                        trust_tier=up.trust_tier,
+                        confidence=up.confidence,
+                        evidence_ids=evidence_ids,
+                        now_ms=now_ms,
+                    )
+                if up.rel and up.target_id and self.graph.get_node(up.target_id) is not None:
+                    self.graph.set_relation(
+                        up.entity_id,
+                        up.rel,
+                        up.target_id,
+                        trust_tier=up.trust_tier,
+                        confidence=up.confidence,
+                        evidence_ids=evidence_ids,
+                        now_ms=now_ms,
+                    )
+            except (ValueError, KeyError):
+                continue
+
     def _flush_episode(self) -> None:
         self._cancel_flush_timer()
         if not self._episode_items:
             self._episode_start_ms = None
+            self._episode_active_origin = ""
             return
         items = self._episode_items
         self._episode_items = []
         self._episode_start_ms = None
+        self._episode_active_origin = ""
 
-        engaged = any(
-            ev.kind == SignalKind.VOLITION
-            or ev.is_unclosed
-            or ev.kind == SignalKind.MEMORY_ECHO
-            for ev in items
-        )
-        if not engaged:
-            return
-
-        content_items = [ev for ev in items if ev.kind != SignalKind.MEMORY_ECHO]
-        if not content_items:
-            return
-
-        gist = _synthesize_gist(content_items)
-        impressions = _extract_episode_impressions(content_items)
-        if not gist or not impressions:
-            return
-        end_ms = content_items[-1].timestamp_ms
-        lines = [f"[{ev.kind.value}] {ev.text}" for ev in content_items]
-        enc_meta: dict[str, Any] = {
-            "created_ms": end_ms,
-            "source_signal_id": content_items[-1].signal_id,
-            "source_signal_ids": [ev.signal_id for ev in content_items],
-            "kind": content_items[-1].kind.value,
-        }
-        merge_thr = float(getattr(self.store, "_merge_threshold", _KEYWORD_MERGE_THRESHOLD))
+        recent_snapshot = list(self._recent_facts[-3:])
 
         async def _consolidate() -> None:
+            result = await self.consolidator.consolidate(items, recent_facts=recent_snapshot)
+            if not result.events:
+                return
+
+            end_ms = items[-1].timestamp_ms
+            merge_thr = float(getattr(self.store, "_merge_threshold", _KEYWORD_MERGE_THRESHOLD))
+            primary_summary = result.events[0].fact
+            archive_lines = [ev.fact for ev in result.events]
+            arc_meta: dict[str, Any] = {
+                "channel": result.events[0].channel,
+                "entities": list(dict.fromkeys(e for ev in result.events for e in ev.entities)),
+                "source_signal_ids": list(
+                    dict.fromkeys(sid for ev in result.events for sid in ev.source_signal_ids)
+                ),
+            }
+
             is_near_dup = False
-            if len(impressions) == 1:
-                existing = await self._search_store(gist, k=1, now_ms=end_ms)
-                if existing and existing[0].score >= merge_thr:
+            if len(result.events) == 1:
+                existing = await self._search_with_stats(primary_summary, k=1, now_ms=end_ms)
+                if existing.hits and existing.hits[0].score >= merge_thr:
                     is_near_dup = True
 
-            if self.archive is not None and not is_near_dup and gist not in self._encoded_texts:
+            arc_id: str | None = None
+            if self.archive is not None and not is_near_dup and primary_summary not in self._encoded_texts:
                 arc_id = await self.archive.record_episode(
-                    gist,
-                    lines,
+                    primary_summary,
+                    archive_lines,
                     created_ms=end_ms,
-                    meta={"source_signal_ids": enc_meta["source_signal_ids"]},
+                    meta=arc_meta,
                 )
-                enc_meta["archive_id"] = arc_id
 
-            self._encoded_texts.add(gist)
-            for imp in impressions:
-                self._encoded_texts.add(imp)
-                await self.store.add(imp, dict(enc_meta))
+            saved_event_ids: list[str] = []
+            for draft in result.events:
+                self._encoded_texts.add(draft.fact)
+                self._recent_facts.append(draft.fact)
+                if len(self._recent_facts) > 12:
+                    self._recent_facts = self._recent_facts[-12:]
+                ev_meta: dict[str, Any] = {
+                    "created_ms": int(draft.created_ms or end_ms),
+                    "channel": draft.channel,
+                    "entities": list(draft.entities),
+                    "tone": draft.tone,
+                    "source_signal_ids": list(draft.source_signal_ids),
+                    "source_signal_id": draft.source_signal_ids[-1] if draft.source_signal_ids else "",
+                }
+                if arc_id:
+                    ev_meta["archive_id"] = arc_id
+                eid = await self.store.add(draft.fact, ev_meta)
+                if eid:
+                    saved_event_ids.append(eid)
+
+            if result.entity_updates and saved_event_ids:
+                self._apply_entity_updates(result.entity_updates, saved_event_ids, end_ms)
 
         self.ctx.spawn(_consolidate())
 
+    def _record_raw_item(self, packet: BroadcastPacket, ctx: RuntimeContext) -> None:
+        focus = packet.focus
+        payload = focus.payload if isinstance(focus.payload, Mapping) else {}
+        text = str(payload.get("text") or "").strip()
+        tool_name = str(payload.get("tool") or "").strip().lower()
+        stim_ch = str(payload.get("channel") or "").strip().lower()
+        origin = str(payload.get("origin") or "").strip().lower()
+
+        if focus.kind not in _RAW_BUFFER_KINDS:
+            return
+        if not text and not tool_name:
+            return
+        # Skip preliminary unclosed speech volitions in the readiness brake window.
+        if (
+            focus.kind == SignalKind.VOLITION
+            and not tool_name
+            and focus.is_unclosed
+            and focus.fired_count < 2
+        ):
+            return
+        # Only capture failed/interrupted efference copies or closed intentions.
+        if focus.kind == SignalKind.EFFERENCE_COPY and not (
+            bool(payload.get("failed")) or bool(payload.get("interrupted"))
+        ):
+            return
+        if focus.kind == SignalKind.EPISODIC_INTENTION and focus.is_unclosed:
+            return
+
+        # Natural boundary: external origin channel switch (tool/system/work stay inside current episode).
+        is_external_switch = (
+            focus.kind == SignalKind.SENSORY_ONSET
+            and stim_ch not in ("tool", "system", "work")
+            and bool(origin)
+        )
+        if (
+            is_external_switch
+            and self._episode_items
+            and self._episode_active_origin
+            and origin != self._episode_active_origin
+        ):
+            self._flush_episode()
+
+        raw_item = RawEpisodeItem(
+            timestamp_ms=packet.timestamp_ms,
+            signal_id=focus.signal_id,
+            kind=focus.kind,
+            text=text,
+            urgency_u=float(packet.focus_urgency_u),
+            is_unclosed=bool(focus.is_unclosed),
+            channel=stim_ch,
+            origin=origin,
+            channel_scope=str(payload.get("channel_scope") or "").strip().lower(),
+            platform=str(payload.get("platform") or "").strip().lower(),
+            sender_id=str(payload.get("sender_id") or payload.get("user_id") or "").strip(),
+            sender_name=str(payload.get("sender_name") or "").strip(),
+            sender_role=str(payload.get("sender_role") or "").strip().lower(),
+            tool=tool_name,
+            failed=bool(payload.get("failed")),
+            interrupted=bool(payload.get("interrupted")),
+        )
+
+        # Deduplicate repeated firings of the same signal_id without resetting settle timer.
+        for idx, prev in enumerate(self._episode_items):
+            if prev.signal_id == focus.signal_id:
+                self._episode_items[idx] = raw_item
+                return
+
+        if self._episode_start_ms is None:
+            self._episode_start_ms = packet.timestamp_ms
+        if is_external_switch:
+            self._episode_active_origin = origin
+        self._episode_items.append(raw_item)
+
+        # Natural boundary: intention closed or capacity ceiling reached.
+        if (
+            focus.kind == SignalKind.EPISODIC_INTENTION
+            or len(self._episode_items) >= self.episode_max_events
+        ):
+            self._flush_episode()
+            return
+
+        if self.episode_gap_ms <= 0:
+            self._flush_episode()
+        else:
+            self._cancel_flush_timer()
+            target_ms = min(
+                self._episode_start_ms + self.episode_max_ms,
+                packet.timestamp_ms + self.episode_gap_ms,
+            )
+            if target_ms <= packet.timestamp_ms:
+                self._flush_episode()
+            else:
+                self._flush_handle = ctx.schedule_at(target_ms, self._on_episode_timer)
+
+    def _check_prudent_reinforcement(self, packet: BroadcastPacket, now_ms: int) -> None:
+        if not self._pending_reinforcements:
+            return
+        cutoff = now_ms - self.reinforcement_window_ms
+        self._pending_reinforcements = [
+            pr for pr in self._pending_reinforcements if pr.emitted_ms >= cutoff
+        ]
+        if not self._pending_reinforcements:
+            return
+
+        focus = packet.focus
+        payload = focus.payload if isinstance(focus.payload, Mapping) else {}
+        if focus.kind not in (SignalKind.THOUGHT, SignalKind.VOLITION):
+            return
+        if focus.kind == SignalKind.VOLITION and focus.is_unclosed and focus.fired_count < 2:
+            return
+        focus_text = str(payload.get("text") or "").strip()
+        reply_to = str(payload.get("reply_to") or "").strip()
+        if not focus_text:
+            return
+
+        remaining: list[_PendingReinforcement] = []
+        touch_fn = getattr(self.store, "touch", None)
+        for pr in self._pending_reinforcements:
+            adopted = (
+                (reply_to and reply_to == pr.echo_signal_id)
+                or keyword_relevance(pr.fact, focus_text) >= _REINFORCE_RELEVANCE_THRESHOLD
+            )
+            if adopted:
+                if callable(touch_fn):
+                    touch_fn(pr.entry_id, now_ms)
+                self.graph.reinforce_by_event(pr.entity_ids, pr.entry_id, now_ms)
+            else:
+                remaining.append(pr)
+        self._pending_reinforcements = remaining
+
+    def _maybe_emit_entity_cognition(
+        self,
+        packet: BroadcastPacket,
+        now_ms: int,
+        *,
+        matches: list[tuple[Any, str]] | None = None,
+    ) -> list[str]:
+        """Mode 1 (Route B): microsecond read-only entity disambiguation on first appearance."""
+        focus = packet.focus
+        payload = focus.payload if isinstance(focus.payload, Mapping) else {}
+        text = str(payload.get("text") or "").strip()
+        if focus.kind not in (SignalKind.SENSORY_ONSET, SignalKind.THOUGHT):
+            return []
+
+        if matches is None:
+            matches = self.graph.match_entities(
+                text,
+                sender_id=str(payload.get("sender_id") or payload.get("user_id") or ""),
+                sender_name=str(payload.get("sender_name") or ""),
+                platform=str(payload.get("platform") or ""),
+                min_alias_confidence=0.60,
+                now_ms=now_ms,
+            )
+        if not matches:
+            return []
+
+        matched_ids = [node.entity_id for node, _ in matches]
+        on_stage_entity_ids = {
+            str(item.payload.get("entity_id") or "")
+            for item in packet.stage
+            if item.kind == SignalKind.MEMORY_ECHO
+            and item.payload.get("echo_mode") == "entity_cognition"
+        }
+
+        for node, surface in matches:
+            if node.entity_id in on_stage_entity_ids:
+                continue
+            last_ms = self._last_entity_echo_ms.get(node.entity_id)
+            if last_ms is not None and 0 <= (now_ms - last_ms) < self.entity_mention_cooldown_ms:
+                continue
+            desc = self.graph.format_disambiguation_echo(
+                node.entity_id,
+                matched_surface=surface,
+                min_confidence=0.65,
+                now_ms=now_ms,
+            )
+            if not desc:
+                continue
+            self._last_entity_echo_ms[node.entity_id] = now_ms
+            self.emit(
+                SignalKind.MEMORY_ECHO,
+                {
+                    "text": f"（实体认知）{desc}",
+                    "raw_text": desc,
+                    "echo_mode": "entity_cognition",
+                    "entity_id": node.entity_id,
+                    "reply_to": focus.signal_id,
+                },
+                p0=0.70,
+                u0=0.78,
+                tau_p_ms=20_000.0,
+                tau_r_ms=1_000.0,
+                kappa=0.0,
+            )
+            break
+
+        return matched_ids
+
     def on_broadcast(self, packet: BroadcastPacket, ctx: RuntimeContext) -> None:
         focus = packet.focus
-        text = str(focus.payload.get("text", "")).strip()
+        now = ctx.now_ms()
+        payload = focus.payload if isinstance(focus.payload, Mapping) else {}
+        text = str(payload.get("text", "")).strip()
+        tool_name = str(payload.get("tool") or "").strip().lower()
+
+        # 0. Validate whether consciousness adopted a recently emitted MEMORY_ECHO.
+        self._check_prudent_reinforcement(packet, now)
+
+        # 1. Feed raw episode buffer (MEMORY_ECHO & POLICY_SIGNAL are excluded; tool commands ARE included).
+        self._record_raw_item(packet, ctx)
+
         if not text:
             return
 
-        tool_name = str(focus.payload.get("tool") or "").strip().lower()
+        # Engineering compromise for Phase 3: outbound <volition tool="..."> instructions enter the
+        # raw episode buffer for objective consolidation, but do not themselves trigger retrieval yet.
+        if tool_name:
+            return
 
-        # (a) Episode-buffered & endogenously gated encoding (skip outbound tool commands only;
-        # returned tool perceptions are ordinary sensory experiences on the stage).
-        if focus.kind in _ENCODE_KINDS and not tool_name:
-            ev = _EpisodeEvent(
-                timestamp_ms=packet.timestamp_ms,
-                signal_id=focus.signal_id,
-                kind=focus.kind,
-                text=text,
-                urgency_u=float(packet.focus_urgency_u),
-                is_unclosed=bool(focus.is_unclosed),
-            )
-            if self._episode_start_ms is None:
-                self._episode_start_ms = packet.timestamp_ms
-            self._episode_items.append(ev)
+        # Skip preliminary unclosed speech volitions in readiness window.
+        if (
+            focus.kind == SignalKind.VOLITION
+            and focus.is_unclosed
+            and focus.fired_count < 2
+        ):
+            return
 
-            if self.episode_gap_ms <= 0:
-                self._flush_episode()
-            else:
-                self._cancel_flush_timer()
-                target_ms = min(
-                    self._episode_start_ms + self.episode_max_ms,
-                    packet.timestamp_ms + self.episode_gap_ms,
-                )
-                if target_ms <= packet.timestamp_ms:
-                    self._flush_episode()
-                else:
-                    self._flush_handle = ctx.schedule_at(target_ms, self._on_episode_timer)
+        # 2. Match entities read-only across all retrieval focuses so Mode 3 (LONG_TERM_DRIVE)
+        #    also gets seed_entity_ids for 2-hop graph spreading.
+        matched_entities = self.graph.match_entities(
+            text,
+            sender_id=str(payload.get("sender_id") or payload.get("user_id") or ""),
+            sender_name=str(payload.get("sender_name") or ""),
+            platform=str(payload.get("platform") or ""),
+            min_alias_confidence=0.60,
+            now_ms=now,
+        )
+        seed_entity_ids = [node.entity_id for node, _ in matched_entities]
+        self._maybe_emit_entity_cognition(packet, now, matches=matched_entities)
 
-        # (b) Asynchronous associative retrieval combining Focus + on-stage Stage context,
-        # with endogenous ArchiveStore deep recall for unclosed seeking thoughts.
-        if focus.kind in _RETRIEVE_KINDS and not tool_name:
-            start_ms = ctx.now_ms()
-            focus_id = focus.signal_id
-            focus_query = str(focus.payload.get("raw_text", text)).strip()
-            stage_snippets: list[str] = []
-            for item in packet.stage:
-                if item.signal_id == focus_id or item.source == self._name:
-                    continue
-                if item.kind == SignalKind.EFFERENCE_COPY:
-                    continue
-                st_txt = str(item.payload.get("raw_text") or item.payload.get("text") or "").strip()
-                st_txt = _LEADING_TAG_RE.sub("", st_txt).strip()
-                if st_txt and st_txt != focus_query:
+        if focus.kind not in _RETRIEVE_KINDS:
+            return
+
+        # 3. Mode 2 (pattern completion with Margin gate) & Mode 3 (open thought / nocturnal Drive 2-hop deep recall).
+        start_ms = now
+        focus_id = focus.signal_id
+        focus_query = str(payload.get("raw_text", text)).strip()
+        is_deep_recall = (
+            (focus.kind == SignalKind.THOUGHT and bool(focus.is_unclosed))
+            or focus.kind == SignalKind.LONG_TERM_DRIVE
+        )
+
+        stage_snippets: list[str] = []
+        stage_union_texts: list[str] = [focus_query]
+        for item in packet.stage:
+            if item.signal_id == focus_id or item.source == self._name:
+                continue
+            if item.kind == SignalKind.EFFERENCE_COPY:
+                continue
+            st_txt = str(item.payload.get("raw_text") or item.payload.get("text") or "").strip()
+            st_txt = _LEADING_TAG_RE.sub("", st_txt).strip()
+            if st_txt:
+                stage_union_texts.append(st_txt)
+                if st_txt != focus_query and len(stage_snippets) < 2:
                     stage_snippets.append(st_txt)
-                if len(stage_snippets) >= 2:
-                    break
-            context_query = f"{focus_query} {' '.join(stage_snippets)}".strip() if stage_snippets else ""
-            is_deep_recall_thought = (
-                focus.kind == SignalKind.THOUGHT and bool(focus.is_unclosed) and self.archive is not None
+        context_query = f"{focus_query} {' '.join(stage_snippets)}".strip() if stage_snippets else ""
+        stage_union_str = " ".join(stage_union_texts)
+
+        # Graph-guided entity expansion: 1-hop for Mode 2, 2-hop for Mode 3.
+        spread_edge_note = ""
+        guide_entity_ids = list(seed_entity_ids)
+        if is_deep_recall and seed_entity_ids:
+            spread = self.graph.spread_2hop(seed_entity_ids, min_confidence=0.55, now_ms=start_ms)
+            guide_entity_ids = spread.entity_ids
+            if spread.edge_summaries:
+                spread_edge_note = "；".join(spread.edge_summaries[:2])
+
+        async def _retrieve() -> None:
+            primary_out = await self._search_with_stats(
+                focus_query, k=5, now_ms=start_ms, entity_ids=guide_entity_ids
             )
+            merged: dict[str, MemoryHit] = {h.entry_id: h for h in primary_out.hits}
+            eff_pool = primary_out.pool_size
+            eff_margin = primary_out.margin
 
-            async def _retrieve() -> None:
-                merged: dict[str, MemoryHit] = {}
-                for h in await self._search_store(focus_query, k=5, now_ms=start_ms):
-                    merged[h.entry_id] = h
-                if context_query:
-                    for h in await self._search_store(context_query, k=5, now_ms=start_ms):
-                        adj_score = 0.88 * h.score
-                        prev = merged.get(h.entry_id)
-                        if prev is None or adj_score > prev.score:
-                            merged[h.entry_id] = MemoryHit(
-                                entry_id=h.entry_id,
-                                text=h.text,
-                                score=adj_score,
-                                meta=h.meta,
-                            )
+            if context_query:
+                ctx_out = await self._search_with_stats(
+                    context_query, k=5, now_ms=start_ms, entity_ids=guide_entity_ids
+                )
+                eff_pool = max(eff_pool, ctx_out.pool_size)
+                eff_margin = max(eff_margin, ctx_out.margin)
+                for h in ctx_out.hits:
+                    adj_score = 0.88 * h.score
+                    prev = merged.get(h.entry_id)
+                    if prev is None or adj_score > prev.score:
+                        merged[h.entry_id] = MemoryHit(
+                            entry_id=h.entry_id,
+                            text=h.text,
+                            score=adj_score,
+                            meta=h.meta,
+                            event=h.event,
+                        )
 
+            # Mode 2 peak-sharpness Margin gate (replaces business-string blacklists).
+            chosen: MemoryHit | None = None
+            margin_ok = is_deep_recall or eff_pool < _MARGIN_POOL_MIN or eff_margin >= self.min_margin
+            if margin_ok:
                 hits = sorted(merged.values(), key=lambda h: (-h.score, h.entry_id))
-                now = ctx.now_ms()
-                chosen: MemoryHit | None = None
+                now_chk = ctx.now_ms()
                 for hit in hits:
-                    if self._is_eligible(hit, focus_id, now):
+                    if self._is_eligible(hit, focus_id, now_chk):
                         chosen = hit
                         break
 
-                # Deep archival fallback on unclosed seeking thoughts.
-                chosen_archive: tuple[str, str, str] | None = None  # (rec_key, archive_id, body_text)
-                if chosen is None and is_deep_recall_thought and self.archive is not None:
-                    arc_hits = await self.archive.search_archive(focus_query, k=3)
-                    arc_now = ctx.now_ms()
-                    for ah in arc_hits:
-                        rec_key = f"archive:{ah.archive_id}"
-                        last_rec = self._last_recalled_ms.get(rec_key)
-                        if last_rec is not None and 0 <= (arc_now - last_rec) < self.refractory_ms:
+            # Mode 3 archival deep recall fallback with 2-hop graph context.
+            chosen_archive: tuple[str, str, str, int] | None = None  # (rec_key, archive_id, body, created_ms)
+            if chosen is None and is_deep_recall and self.archive is not None:
+                arc_query = f"{focus_query} {spread_edge_note}".strip() if spread_edge_note else focus_query
+                arc_hits = await self.archive.search_archive(arc_query, k=3)
+                arc_now = ctx.now_ms()
+                for ah in arc_hits:
+                    rec_key = f"archive:{ah.archive_id}"
+                    last_rec = self._last_recalled_ms.get(rec_key)
+                    if last_rec is not None and 0 <= (arc_now - last_rec) < self.refractory_ms:
+                        continue
+                    body = (ah.detail if ah.detail and ah.detail != ah.summary else ah.summary).strip()
+                    if not body:
+                        continue
+                    norm_body = _normalize_text(body)
+                    if norm_body:
+                        last_txt = self._last_recalled_ms.get(f"text:{norm_body}")
+                        if last_txt is not None and 0 <= (arc_now - last_txt) < self.refractory_ms:
                             continue
-                        body = ah.detail if ah.detail and ah.detail != ah.summary else ah.summary
-                        body = body.strip()
-                        if not body:
-                            continue
-                        norm_body = _normalize_text(body)
-                        if norm_body:
-                            last_txt = self._last_recalled_ms.get(f"text:{norm_body}")
-                            if last_txt is not None and 0 <= (arc_now - last_txt) < self.refractory_ms:
-                                continue
-                        chosen_archive = (rec_key, ah.archive_id, body)
-                        break
+                    chosen_archive = (rec_key, ah.archive_id, body, int(ah.created_ms))
+                    break
 
-                if chosen is None and chosen_archive is None:
+            if chosen is None and chosen_archive is None:
+                return
+
+            elapsed = ctx.now_ms() - start_ms
+            if elapsed < self.min_latency_ms:
+                await ctx.sleep(self.min_latency_ms - elapsed)
+
+            emit_now = ctx.now_ms()
+            if chosen is not None:
+                if not self._is_eligible(chosen, focus_id, emit_now):
                     return
+                self._last_recalled_ms[chosen.entry_id] = emit_now
+                norm_chosen = _normalize_text(chosen.text)
+                if norm_chosen:
+                    self._last_recalled_ms[f"text:{norm_chosen}"] = emit_now
 
-                elapsed = ctx.now_ms() - start_ms
-                if elapsed < self.min_latency_ms:
-                    await ctx.sleep(self.min_latency_ms - elapsed)
+                denom = max(1e-6, 1.0 - self.threshold)
+                norm = max(0.0, min(1.0, (chosen.score - self.threshold) / denom))
+                u0 = 0.30 + 0.55 * norm
 
-                emit_now = ctx.now_ms()
-                if chosen is not None:
-                    if not self._is_eligible(chosen, focus_id, emit_now):
-                        return
-                    self._last_recalled_ms[chosen.entry_id] = emit_now
-                    norm_chosen = _normalize_text(chosen.text)
-                    if norm_chosen:
-                        self._last_recalled_ms[f"text:{norm_chosen}"] = emit_now
-                    touch_fn = getattr(self.store, "touch", None)
-                    if callable(touch_fn):
-                        touch_fn(chosen.entry_id, emit_now)
+                # Complementarity suppression: heavily attenuate facts already fresh on Stage.
+                if keyword_relevance(chosen.text, stage_union_str) >= _COMPLEMENT_OVERLAP_THRESHOLD:
+                    u0 *= 0.22
 
-                    denom = max(1e-6, 1.0 - self.threshold)
-                    norm = max(0.0, min(1.0, (chosen.score - self.threshold) / denom))
-                    u0 = 0.30 + 0.55 * norm
-                    echo_payload: dict[str, Any] = {
-                        "text": f"（记忆回声）{chosen.text}",
-                        "raw_text": chosen.text,
-                        "entry_id": chosen.entry_id,
-                        "score": round(chosen.score, 4),
-                        "reply_to": focus_id,
-                    }
-                    if chosen.meta.get("archive_id"):
-                        echo_payload["archive_id"] = chosen.meta["archive_id"]
-                    self.emit(
-                        SignalKind.MEMORY_ECHO,
-                        echo_payload,
-                        p0=0.70,
-                        u0=u0,
-                        tau_p_ms=20_000.0,
-                        tau_r_ms=1000.0,
-                        kappa=0.0,
-                    )
-                    return
-
-                assert chosen_archive is not None
-                rec_key, arc_id, body_text = chosen_archive
-                last_rec = self._last_recalled_ms.get(rec_key)
-                if last_rec is not None and 0 <= (emit_now - last_rec) < self.refractory_ms:
-                    return
-                norm_body = _normalize_text(body_text)
-                if norm_body:
-                    last_txt = self._last_recalled_ms.get(f"text:{norm_body}")
-                    if last_txt is not None and 0 <= (emit_now - last_txt) < self.refractory_ms:
-                        return
-                self._last_recalled_ms[rec_key] = emit_now
-                if norm_body:
-                    self._last_recalled_ms[f"text:{norm_body}"] = emit_now
-
-                # Reinforce the recalled archive entry back into the active memory store.
-                await self.store.add(
-                    body_text,
-                    {
-                        "created_ms": emit_now,
-                        "last_active_ms": emit_now,
-                        "archive_id": arc_id,
-                        "source_signal_id": focus_id,
-                        "source_signal_ids": [focus_id],
-                    },
-                )
-                echo_payload = {
-                    "text": f"（记忆回声）{body_text}",
-                    "raw_text": body_text,
-                    "archive_id": arc_id,
-                    "deep_recall": True,
+                formatted = _format_memory_echo(chosen.text, chosen.event, emit_now)
+                echo_payload: dict[str, Any] = {
+                    "text": formatted,
+                    "raw_text": chosen.text,
+                    "entry_id": chosen.entry_id,
+                    "score": round(chosen.score, 4),
+                    "margin": round(eff_margin, 4),
+                    "echo_mode": "deep_recall" if is_deep_recall else "pattern_completion",
                     "reply_to": focus_id,
                 }
-                self.emit(
+                if chosen.meta.get("archive_id"):
+                    echo_payload["archive_id"] = chosen.meta["archive_id"]
+                env = self.emit(
                     SignalKind.MEMORY_ECHO,
                     echo_payload,
                     p0=0.70,
-                    u0=0.68,
+                    u0=u0,
                     tau_p_ms=20_000.0,
                     tau_r_ms=1000.0,
                     kappa=0.0,
                 )
+                # Queue for prudent retrieval reinforcement (NO unconditional touch() here).
+                ent_ids = tuple(chosen.event.entities) if chosen.event is not None else ()
+                self._pending_reinforcements.append(
+                    _PendingReinforcement(
+                        entry_id=chosen.entry_id,
+                        fact=chosen.text,
+                        entity_ids=ent_ids,
+                        echo_signal_id=env.signal_id,
+                        emitted_ms=emit_now,
+                    )
+                )
+                return
 
-            ctx.spawn(_retrieve())
+            assert chosen_archive is not None
+            rec_key, arc_id, body_text, arc_created_ms = chosen_archive
+            last_rec = self._last_recalled_ms.get(rec_key)
+            if last_rec is not None and 0 <= (emit_now - last_rec) < self.refractory_ms:
+                return
+            norm_body = _normalize_text(body_text)
+            if norm_body:
+                last_txt = self._last_recalled_ms.get(f"text:{norm_body}")
+                if last_txt is not None and 0 <= (emit_now - last_txt) < self.refractory_ms:
+                    return
+            self._last_recalled_ms[rec_key] = emit_now
+            if norm_body:
+                self._last_recalled_ms[f"text:{norm_body}"] = emit_now
+
+            # Revive archived memory back into the active episodic pool.
+            revived_id = await self.store.add(
+                body_text,
+                {
+                    "created_ms": arc_created_ms or emit_now,
+                    "last_active_ms": emit_now,
+                    "archive_id": arc_id,
+                    "source_signal_id": focus_id,
+                    "source_signal_ids": [focus_id],
+                },
+            )
+            fake_ev = EpisodicEvent(event_id=revived_id, created_ms=arc_created_ms, fact=body_text)
+            formatted = _format_memory_echo(body_text, fake_ev, emit_now)
+            echo_payload = {
+                "text": formatted,
+                "raw_text": body_text,
+                "archive_id": arc_id,
+                "deep_recall": True,
+                "echo_mode": "deep_recall",
+                "reply_to": focus_id,
+            }
+            if spread_edge_note:
+                echo_payload["graph_path"] = spread_edge_note
+            env = self.emit(
+                SignalKind.MEMORY_ECHO,
+                echo_payload,
+                p0=0.70,
+                u0=0.68,
+                tau_p_ms=20_000.0,
+                tau_r_ms=1000.0,
+                kappa=0.0,
+            )
+            if revived_id:
+                self._pending_reinforcements.append(
+                    _PendingReinforcement(
+                        entry_id=revived_id,
+                        fact=body_text,
+                        entity_ids=tuple(guide_entity_ids),
+                        echo_signal_id=env.signal_id,
+                        emitted_ms=emit_now,
+                    )
+                )
+
+        ctx.spawn(_retrieve())
+
+    def export_sleep_candidates(
+        self,
+        now_ms: int | None = None,
+        *,
+        min_reinforce_count: int = 2,
+        min_graph_confidence: float = 0.75,
+    ) -> dict[str, Any]:
+        """Read-only export of high-value episodic events and stable graph facts for sleep consolidation."""
+        t = self.ctx.now_ms() if now_ms is None else int(now_ms)
+        list_fn = getattr(self.store, "list_events", None)
+        events = list_fn(t) if callable(list_fn) else []
+        episodic_out = [
+            {
+                "event_id": ev.event_id,
+                "created_ms": int(ev.created_ms),
+                "channel": ev.channel,
+                "entities": list(ev.entities),
+                "fact": ev.fact,
+                "tone": ev.tone,
+                "reinforce_count": int(ev.reinforce_count),
+                "stability_ms": float(ev.stability_ms),
+                "archive_id": ev.archive_id,
+            }
+            for ev in events
+            if int(ev.reinforce_count) >= int(min_reinforce_count) or ev.seeded
+        ]
+        return {
+            "episodic_events": episodic_out,
+            "graph_knowledge": self.graph.export_stable_knowledge(
+                min_confidence=min_graph_confidence,
+                now_ms=t,
+            ),
+        }
+
+
+__all__ = [
+    "ConsolidationResult",
+    "DEFAULT_STABILITY_MS",
+    "DraftEpisodicEvent",
+    "EmbeddingMemoryStore",
+    "EntityKnowledgeGraph",
+    "EntityUpdate",
+    "EpisodeConsolidator",
+    "EpisodicEvent",
+    "EpisodicSearchOutcome",
+    "KeywordMemoryStore",
+    "LLMConsolidator",
+    "MAX_STABILITY_MS",
+    "MemoryHit",
+    "MemoryStore",
+    "MemorySubsystem",
+    "RETENTION_FLOOR",
+    "RawEpisodeItem",
+    "RuleConsolidator",
+    "SEEDED_STABILITY_MS",
+    "_EMBEDDING_MERGE_THRESHOLD",
+    "_KEYWORD_MERGE_THRESHOLD",
+    "_bigram_jaccard",
+    "_char_bigrams",
+    "_cosine",
+    "_normalize_text",
+]

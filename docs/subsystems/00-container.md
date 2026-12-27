@@ -8,7 +8,7 @@
 1. 通过 `_ContainerContext` 向各子系统提供时钟感知的 `now_ms / schedule_at / notify_signal_changed / spawn / sleep`（**INV-2**）；
 2. 每次评估前收集全部子系统的活跃信号包络，并与内部影子快照 `_shadow` 做 diff 生成不可变 `TraceRecord`；
 3. 对新出现的 `SENSORY_ONSET` 包络调用 `PreValveCalibrator` 钩子（v1 默认 `IdentityCalibrator` 直通）；
-4. 调用无状态 `CompetitionValve` 执行胜者通吃点火，并严格按**原子事务顺序**完成胜出裁决（零自我抑制）、置 `winner.stage_onset_ms = now_ms`、快照冻结、容器级放电、审计落盘、非阻塞扇出；
+4. 调用无状态 `CompetitionValve` 执行胜者通吃点火，并严格按**原子事务顺序**完成胜出裁决（零自我抑制）、置 `winner.stage_onset_ms = now_ms`、`winner.fired_count += 1`、快照冻结（使 `StageItemSnapshot.fired_count` 准确反映本次点火后的累计次数，如第 1 次为 `1`、第 2 次为 `2`）、置放电锚点 `winner.last_fired_ms = now_ms`、审计落盘（含 `fired_count`）、非阻塞扇出；
 5. 调用 `find_next_crossing` 求解下一次最早越线时刻 `t_cross`，仅注册**唯一一个**单次唤醒句柄；无候选时记录 `IDLE_SLEEP` 并零轮询挂起。
 
 ## 2. `evaluate()` 循环与防重入

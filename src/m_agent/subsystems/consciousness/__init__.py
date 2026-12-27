@@ -12,6 +12,12 @@ from m_agent.subsystems.consciousness.context_pruner import (
     build_system_prompt,
 )
 from m_agent.subsystems.consciousness.stream_engine import ConsciousnessSubsystem
+from m_agent.subsystems.consciousness.working_memory import (
+    WorkingMemoryBuffer,
+    WorkingMemoryItem,
+    format_relative_age,
+    is_low_info_placeholder,
+)
 
 __all__ = [
     "Clause",
@@ -23,5 +29,9 @@ __all__ = [
     "RecordingBackend",
     "SYSTEM_PROMPT",
     "TemplateBackend",
+    "WorkingMemoryBuffer",
+    "WorkingMemoryItem",
     "build_system_prompt",
+    "format_relative_age",
+    "is_low_info_placeholder",
 ]

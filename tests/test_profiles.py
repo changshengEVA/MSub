@@ -241,3 +241,157 @@ def test_persona_lifecycle_clone_reset_fallback_session_and_cli(
     assert cli_main(["env", "persona", "alt", "--set", "a", "--clear", "--data-root", root_str]) == 2
     assert cli_main(["env", "persona", "alt", "--clear", "--data-root", root_str]) == 0
     assert pm.get_env_info("alt").has_persona is False
+
+
+def test_layered_profile_dotenv_precedence_and_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from m_agent.adapters import LabConfig, load_env_values
+
+    monkeypatch.delenv("M_AGENT_LLM_MODEL", raising=False)
+    monkeypatch.delenv("M_AGENT_QQ_WS_URL", raising=False)
+    monkeypatch.delenv("M_AGENT_QQ_TOKEN", raising=False)
+    monkeypatch.delenv("M_AGENT_QQ_PRIMARY_USER", raising=False)
+    monkeypatch.delenv("M_AGENT_QQ_ALLOWED_USERS", raising=False)
+    monkeypatch.delenv("M_AGENT_QQ_ALLOWED_GROUPS", raising=False)
+
+    root_env = tmp_path / ".env"
+    root_env.write_text(
+        "M_AGENT_LLM_BASE_URL=https://api.example.com/v1\n"
+        "M_AGENT_LLM_MODEL=base-model\n"
+        "M_AGENT_LLM_API_KEY=sk-base\n"
+        "M_AGENT_QQ_WS_URL=ws://127.0.0.1:3001\n"
+        "M_AGENT_QQ_TOKEN=base-tok\n"
+        "M_AGENT_QQ_PRIMARY_USER=10001\n"
+        "M_AGENT_QQ_ALLOWED_GROUPS=90001, 90002\n",
+        encoding="utf-8",
+    )
+
+    pm = ProfileManager(tmp_path / "data")
+    pm.ensure_default_envs()
+    main_dotenv = pm.dotenv_path("main")
+    assert main_dotenv.is_file()
+    assert pm.get_env_info("main").has_dotenv is False
+
+    # Blank placeholder entries in profile .env must NOT wipe non-empty root .env values.
+    values_blank = load_env_values(root_env, profile_dir=pm.env_dir("main"))
+    assert values_blank["M_AGENT_LLM_MODEL"] == "base-model"
+    assert values_blank["M_AGENT_QQ_PRIMARY_USER"] == "10001"
+
+    cfg_inherit = LabConfig.load(root_env, profile_dir=pm.env_dir("main"))
+    assert cfg_inherit.llm is not None and cfg_inherit.llm.model == "base-model"
+    assert cfg_inherit.qq.primary_user == "10001"
+    assert cfg_inherit.qq.allowed_users == ("10001",)
+    assert cfg_inherit.qq.allowed_groups == ("90001", "90002")
+
+    # Non-empty profile .env entries override root .env.
+    main_dotenv.write_text(
+        "M_AGENT_LLM_MODEL=main-model\n"
+        "M_AGENT_QQ_PRIMARY_USER=20002\n"
+        "M_AGENT_QQ_ALLOWED_USERS=30003\n"
+        "M_AGENT_QQ_TOKEN=\n",
+        encoding="utf-8",
+    )
+    assert pm.get_env_info("main").has_dotenv is True
+    cfg_over = LabConfig.load(root_env, profile_dir=pm.env_dir("main"))
+    assert cfg_over.llm is not None and cfg_over.llm.model == "main-model"
+    assert cfg_over.qq.token == "base-tok"
+    assert cfg_over.qq.primary_user == "20002"
+    assert cfg_over.qq.allowed_users == ("20002", "30003")
+
+    # os.environ takes highest precedence.
+    monkeypatch.setenv("M_AGENT_LLM_MODEL", "env-model")
+    cfg_env = LabConfig.load(root_env, profile_dir=pm.env_dir("main"))
+    assert cfg_env.llm is not None and cfg_env.llm.model == "env-model"
+
+    # public() never leaks QQ token.
+    pub = cfg_over.public()
+    assert "token" not in str(pub.get("qq"))
+    assert "base-tok" not in str(pub)
+
+    # --clone creates a fresh clean .env template (never duplicates bot tokens); reset preserves .env.
+    pm.create_env("alt", clone_from="main")
+    assert pm.get_env_info("alt").has_dotenv is False
+    pm.reset_env("main")
+    assert pm.get_env_info("main").has_dotenv is True
+    assert "20002" in main_dotenv.read_text(encoding="utf-8")
+
+
+def test_single_brain_profile_lock_prevents_split_brain_and_releases_on_switch_and_close(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from m_agent.lab import LabServer
+    from m_agent.profiles import (
+        BRAIN_INFO_FILENAME,
+        ProfileInUseError,
+        discover_running_brain,
+    )
+
+    root = tmp_path / "data"
+    pm = ProfileManager(root)
+    main_info = pm.resolve_for_chat("main")
+    alt_info = pm.create_env("alt")
+
+    async def _run() -> None:
+        session1 = await LabSession.create(
+            LabConfig(),
+            backend="template",
+            memory="keyword",
+            data_dir=main_info.path,
+            profile_name="main",
+            env_random=False,
+            seed_default_drive=False,
+        )
+        server = LabServer(session1, host="127.0.0.1", port=0, profile_manager=pm)
+        await server.start()
+        try:
+            # Endpoint published and discoverable via HTTP probe.
+            assert (main_info.path / BRAIN_INFO_FILENAME).is_file()
+            found = await asyncio.to_thread(discover_running_brain, main_info.path)
+            assert found is not None
+            assert found["profile_name"] == "main"
+            assert found["gateway_url"].endswith("/ws/shell")
+
+            # Starting a second LabSession on the same profile must fail fast with ProfileInUseError.
+            with pytest.raises(ProfileInUseError):
+                await LabSession.create(
+                    LabConfig(),
+                    backend="template",
+                    memory="keyword",
+                    data_dir=main_info.path,
+                    profile_name="main",
+                )
+
+            # Removing or resetting an active profile must be blocked.
+            with pytest.raises(ProfileInUseError):
+                pm.reset_env("main")
+            with pytest.raises(ProfileInUseError):
+                pm.remove_env("main")
+
+            # Switching data_dir transfers the lock to alt and frees main.
+            session1.switch_data_dir(alt_info.path, profile_name="alt")
+            assert await asyncio.to_thread(discover_running_brain, main_info.path) is None
+            found_alt = await asyncio.to_thread(discover_running_brain, alt_info.path)
+            assert found_alt is not None and found_alt["profile_name"] == "alt"
+
+            # main can now be opened by another session cleanly.
+            session_main = await LabSession.create(
+                LabConfig(),
+                backend="template",
+                memory="keyword",
+                data_dir=main_info.path,
+                profile_name="main",
+                env_random=False,
+                seed_default_drive=False,
+            )
+            session_main.close()
+        finally:
+            await server.close()
+
+        # After shutdown, endpoint file is removed and lock is released.
+        assert not (alt_info.path / BRAIN_INFO_FILENAME).exists()
+        assert discover_running_brain(alt_info.path) is None
+        pm.reset_env("alt")
+
+    asyncio.run(_run())

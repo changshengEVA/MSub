@@ -16,6 +16,7 @@ class SignalKind(str, Enum):
     VOLITION = "volition"
     EPISODIC_INTENTION = "episodic_intention"
     LONG_TERM_DRIVE = "long_term_drive"
+    POLICY_SIGNAL = "policy_signal"
     CUSTOM = "custom"
 
 
@@ -53,6 +54,7 @@ class StageItemSnapshot:
     presence_p: float
     is_unclosed: bool
     payload: Mapping[str, Any]
+    fired_count: int = 1
 
 
 @dataclass(frozen=True)

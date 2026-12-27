@@ -9,13 +9,40 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import threading
 from typing import Any
+from urllib.request import ProxyHandler, build_opener
+
+from m_agent.adapters.config import read_env
 
 DEFAULT_CHAT_ENV = "main"
 DEFAULT_LAB_ENV = "lab"
 LEGACY_ENV = "legacy"
 PERSONA_FILENAME = "persona.md"
+ENV_DOTENV_FILENAME = ".env"
+BRAIN_LOCK_FILENAME = ".brain.lock"
+BRAIN_INFO_FILENAME = ".brain.json"
 MAX_PERSONA_CHARS = 8000
+
+PROFILE_DOTENV_TEMPLATE = """# M-Agent 档位专属配置（仅对当前档位生效；非空项会覆盖项目根目录 .env，留空则自动继承根目录 .env）
+
+# --- QQ 外设壳配置（OneBot v11 / NapCatQQ 正向 WebSocket）---
+# NapCatQQ WebSocket 服务器地址（留空默认 ws://127.0.0.1:3001）
+M_AGENT_QQ_WS_URL=
+# OneBot Access Token（若 NapCatQQ 未设置 Token 可留空）
+M_AGENT_QQ_TOKEN=
+# 主人个人 QQ 号（必填：既是私聊白名单，也使 im_qq 启动即绑定目标、支持主动/半夜发私聊）
+M_AGENT_QQ_PRIMARY_USER=
+# 可选：额外允许私聊交互的 QQ 号（多个用英文逗号分隔）
+M_AGENT_QQ_ALLOWED_USERS=
+# 可选：允许旁听与发言的 QQ 群号（多个用英文逗号分隔，不填则不响应群聊）
+M_AGENT_QQ_ALLOWED_GROUPS=
+
+# --- 可选：仅在当前档位覆盖模型或接口（留空继承根目录 .env）---
+# M_AGENT_LLM_BASE_URL=
+# M_AGENT_LLM_MODEL=
+# M_AGENT_LLM_API_KEY=
+"""
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,47}$")
 _WIN_RESERVED = frozenset(
@@ -170,6 +197,16 @@ def _has_persona_file(env_path: Path) -> bool:
         return False
 
 
+def _has_dotenv_overrides(env_path: Path) -> bool:
+    p = env_path / ENV_DOTENV_FILENAME
+    if not p.is_file():
+        return False
+    try:
+        return any(str(v).strip() != "" for v in read_env(p).values())
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class EnvInfo:
     """Metadata and storage counts for a single M-Agent profile/environment ('档')."""
@@ -184,6 +221,7 @@ class EnvInfo:
     archive_count: int
     session_count: int
     has_persona: bool = False
+    has_dotenv: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -197,7 +235,220 @@ class EnvInfo:
             "archive_count": self.archive_count,
             "session_count": self.session_count,
             "has_persona": self.has_persona,
+            "has_dotenv": self.has_dotenv,
         }
+
+
+_IN_PROCESS_LOCKS: set[str] = set()
+_IN_PROCESS_GUARD = threading.Lock()
+
+
+def _lock_key(data_dir: str | Path) -> str:
+    return os.path.normcase(str(Path(data_dir).resolve()))
+
+
+def read_brain_info(data_dir: str | Path) -> dict[str, Any] | None:
+    """Safely read .brain.json published by a running brain process for data_dir."""
+    info_path = Path(data_dir) / BRAIN_INFO_FILENAME
+    if not info_path.is_file():
+        return None
+    try:
+        raw = json.loads(info_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def is_profile_locked_in_process(data_dir: str | Path) -> bool:
+    """Return True if this Python process already holds the brain lock for data_dir."""
+    key = _lock_key(data_dir)
+    with _IN_PROCESS_GUARD:
+        return key in _IN_PROCESS_LOCKS
+
+
+def discover_running_brain(data_dir: str | Path, *, timeout: float = 0.6) -> dict[str, Any] | None:
+    """Probe .brain.json endpoint to confirm a live brain serves data_dir right now."""
+    info = read_brain_info(data_dir)
+    if not info:
+        return None
+    lab_url = str(info.get("lab_url") or "").strip().rstrip("/")
+    if not lab_url:
+        return None
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(f"{lab_url}/api/state", timeout=timeout) as resp:
+            state = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    sid = str(state.get("session_id") or "").strip()
+    if not sid:
+        return None
+    info_sid = str(info.get("session_id") or "").strip()
+    info_prof = str(info.get("profile_name") or "").strip()
+    state_prof = str(state.get("profile_name") or "").strip()
+    if sid != info_sid and not (info_prof and state_prof == info_prof):
+        return None
+    return {
+        **info,
+        "session_id": sid,
+        "profile_name": state.get("profile_name"),
+        "state": state,
+    }
+
+
+class ProfileInUseError(RuntimeError):
+    """Raised when attempting to run a second brain or delete/reset an active profile."""
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        *,
+        profile_name: str | None = None,
+        brain_info: dict[str, Any] | None = None,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.profile_name = profile_name
+        self.brain_info = dict(brain_info) if isinstance(brain_info, dict) else None
+        target = f"档位 '{profile_name}'" if profile_name else f"目录 '{self.data_dir}'"
+        details: list[str] = []
+        if self.brain_info:
+            if self.brain_info.get("pid"):
+                details.append(f"PID={self.brain_info['pid']}")
+            if self.brain_info.get("gateway_url"):
+                details.append(f"网关={self.brain_info['gateway_url']}")
+            if self.brain_info.get("lab_url"):
+                details.append(f"实验台={self.brain_info['lab_url']}")
+        info_str = f"（{'，'.join(details)}）" if details else ""
+        super().__init__(
+            f"{target} 已有常驻大脑在运行{info_str}，为避免双开损坏记忆文件已阻止启动。"
+            f"请改用 `chat` / `shell chat` / `shell qq` / `shell cli` 接入该大脑，或先停止已有进程。"
+        )
+
+
+class BrainInstanceLock:
+    """Exclusive OS + in-process lock guaranteeing at most one LabSession per data directory."""
+
+    def __init__(self, data_dir: Path, norm_key: str, fh: Any) -> None:
+        self.data_dir = data_dir
+        self._norm_key = norm_key
+        self._fh: Any = fh
+        self._lock_path = data_dir / BRAIN_LOCK_FILENAME
+        self._info_path = data_dir / BRAIN_INFO_FILENAME
+        self._released = False
+
+    @classmethod
+    def acquire(cls, data_dir: str | Path, *, profile_name: str | None = None) -> BrainInstanceLock:
+        target_dir = Path(data_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        norm_key = _lock_key(target_dir)
+        with _IN_PROCESS_GUARD:
+            if norm_key in _IN_PROCESS_LOCKS:
+                raise ProfileInUseError(
+                    target_dir,
+                    profile_name=profile_name,
+                    brain_info=read_brain_info(target_dir),
+                )
+        lock_path = target_dir / BRAIN_LOCK_FILENAME
+        fh = lock_path.open("a+b")
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"1")
+                fh.flush()
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            raise ProfileInUseError(
+                target_dir,
+                profile_name=profile_name,
+                brain_info=read_brain_info(target_dir),
+            ) from exc
+
+        with _IN_PROCESS_GUARD:
+            if norm_key in _IN_PROCESS_LOCKS:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                raise ProfileInUseError(
+                    target_dir,
+                    profile_name=profile_name,
+                    brain_info=read_brain_info(target_dir),
+                )
+            _IN_PROCESS_LOCKS.add(norm_key)
+        return cls(target_dir, norm_key, fh)
+
+    def write_info(self, info: dict[str, Any]) -> None:
+        if self._released:
+            return
+        try:
+            _write_json_atomic(self._info_path, dict(info))
+        except OSError:
+            pass
+
+    def clear_info(self) -> None:
+        try:
+            if self._info_path.is_file():
+                self._info_path.unlink()
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self.clear_info()
+        fh = self._fh
+        self._fh = None
+        if fh is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+        try:
+            if self._lock_path.is_file():
+                self._lock_path.unlink()
+        except OSError:
+            pass
+        with _IN_PROCESS_GUARD:
+            _IN_PROCESS_LOCKS.discard(self._norm_key)
 
 
 class ProfileManager:
@@ -299,6 +550,9 @@ class ProfileManager:
                 raise FileExistsError(f"存档环境 '{clean}' 已存在")
             for sub in _ENV_SUBDIRS:
                 (target / sub).mkdir(parents=True, exist_ok=True)
+            dotenv_target = target / ENV_DOTENV_FILENAME
+            if not dotenv_target.is_file():
+                _write_text_atomic(dotenv_target, PROFILE_DOTENV_TEMPLATE)
             meta_path = target / "env.json"
             if not meta_path.is_file():
                 _write_json_atomic(
@@ -330,6 +584,10 @@ class ProfileManager:
         for sub in _ENV_SUBDIRS:
             (target / sub).mkdir(parents=True, exist_ok=True)
 
+        dotenv_target = target / ENV_DOTENV_FILENAME
+        if not dotenv_target.is_file():
+            _write_text_atomic(dotenv_target, PROFILE_DOTENV_TEMPLATE)
+
         _write_json_atomic(
             target / "env.json",
             {
@@ -346,6 +604,12 @@ class ProfileManager:
         target = self.env_dir(clean)
         if not target.exists():
             return False
+        if is_profile_locked_in_process(target) or discover_running_brain(target) is not None:
+            raise ProfileInUseError(
+                target,
+                profile_name=clean,
+                brain_info=read_brain_info(target),
+            )
         assert target.resolve().parent == self.envs_dir.resolve()
         shutil.rmtree(target)
         self.ensure_default_envs()
@@ -356,6 +620,12 @@ class ProfileManager:
         if not self.env_exists(clean):
             raise FileNotFoundError(f"存档环境 '{clean}' 不存在")
         target = self.env_dir(clean)
+        if is_profile_locked_in_process(target) or discover_running_brain(target) is not None:
+            raise ProfileInUseError(
+                target,
+                profile_name=clean,
+                brain_info=read_brain_info(target),
+            )
         for sub in ("memory", "sessions"):
             sub_path = target / sub
             if sub_path.exists():
@@ -365,6 +635,9 @@ class ProfileManager:
 
     def persona_path(self, name: str) -> Path:
         return self.env_dir(name) / PERSONA_FILENAME
+
+    def dotenv_path(self, name: str) -> Path:
+        return self.env_dir(name) / ENV_DOTENV_FILENAME
 
     def get_persona(self, name: str, *, include_global_fallback: bool = False) -> str:
         clean = validate_env_name(name)
@@ -431,6 +704,7 @@ class ProfileManager:
             archive_count=_count_archives(target),
             session_count=_count_sessions(target),
             has_persona=_has_persona_file(target),
+            has_dotenv=_has_dotenv_overrides(target),
         )
 
     def list_envs(self) -> list[EnvInfo]:

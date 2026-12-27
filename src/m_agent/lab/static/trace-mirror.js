@@ -12,7 +12,17 @@
   const HOUR_MS = 3600 * 1000;
   const MIN_MS = 60 * 1000;
   const START_SIM_MS = 21 * HOUR_MS + 40 * MIN_MS;
-  const SUBSYSTEM_KEYS = ["sensory", "memory", "consciousness", "intention", "drive", "action"];
+  const SUBSYSTEM_KEYS = [
+    "sensory",
+    "sensory_vision",
+    "sensory_audio",
+    "memory",
+    "consciousness",
+    "intention",
+    "policy",
+    "drive",
+    "action",
+  ];
 
   const KIND_MAP = {
     sensory_onset: "sensory",
@@ -21,6 +31,7 @@
     thought: "thought",
     volition: "volition",
     episodic_intention: "intention",
+    policy_signal: "policy",
     long_term_drive: "drive",
     custom: "custom",
   };
@@ -43,8 +54,8 @@
 
   function sigAngle(sig) {
     const idx = SUBSYSTEM_KEYS.indexOf(sig.sys);
-    const base = -Math.PI / 2 + ((idx >= 0 ? idx : 0) * Math.PI * 2) / 6;
-    const offset = (hashUnit(sig.id) * 2 - 1) * 0.38;
+    const base = -Math.PI / 2 + ((idx >= 0 ? idx : 0) * Math.PI * 2) / SUBSYSTEM_KEYS.length;
+    const offset = (hashUnit(sig.id) * 2 - 1) * 0.26;
     return base + offset;
   }
 
@@ -269,6 +280,7 @@
       if (ch === "dialog") return "对话";
       if (ch === "work") return "工作区报错";
       if (ch === "tool") return "工具返回";
+      if (ch === "system") return "系统反馈";
       if (ch === "env") return "环境";
       return ch || "输入";
     }
@@ -327,6 +339,8 @@
         } else if (mappedKind === "intention") {
           const cue = st.payload.cue ? ` [线索: ${st.payload.cue}]` : "";
           appendLog({ t, type: "meta", sys: sig.sys, meta: "新增临时意图", text: `${sig.text}${cue}`, sigId: sig.id });
+        } else if (mappedKind === "policy") {
+          appendLog({ t, type: "meta", sys: sig.sys, meta: "行为准则/经验", text: sig.text, sigId: sig.id });
         } else if (mappedKind === "drive") {
           appendLog({ t, type: "meta", sys: sig.sys, meta: "长期倾向", text: sig.text, sigId: sig.id });
         }

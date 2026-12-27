@@ -9,7 +9,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from m_agent.core.trace import TraceRecord
+from m_agent.gateway import ShellGateway, is_websocket_upgrade
 from m_agent.lab.session import LabSession
+from m_agent.profiles import ProfileInUseError, ProfileManager, validate_env_name
 from m_agent.lab.tracks import (
     delete_user_track,
     list_builtin_tracks,
@@ -36,10 +38,19 @@ _STATUS_TEXT = {
 class LabServer:
     """Minimal HTTP/1.1 + Server-Sent Events server backed by asyncio.start_server."""
 
-    def __init__(self, session: LabSession, *, host: str = "127.0.0.1", port: int = 8765) -> None:
+    def __init__(
+        self,
+        session: LabSession,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        profile_manager: ProfileManager | None = None,
+    ) -> None:
         self.session = session
         self.host = host
         self.port = int(port)
+        self.profile_manager = profile_manager
+        self.gateway = ShellGateway(session)
         self._server: asyncio.AbstractServer | None = None
         self._sse_clients: set[asyncio.Queue[dict[str, Any]]] = set()
 
@@ -51,6 +62,14 @@ class LabServer:
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        bport = self.bound_port
+        connect_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+        self.session.publish_endpoint(
+            host=connect_host,
+            port=bport,
+            lab_url=f"http://{connect_host}:{bport}",
+            gateway_url=f"ws://{connect_host}:{bport}/ws/shell",
+        )
 
     async def serve_forever(self) -> None:
         if self._server is None:
@@ -60,6 +79,7 @@ class LabServer:
             await self._server.serve_forever()
 
     async def close(self) -> None:
+        await self.gateway.close()
         self.session.close()
         for q in list(self._sse_clients):
             q.put_nowait({"type": "_close"})
@@ -208,9 +228,98 @@ class LabServer:
             req = await self._read_request(reader)
             if req is None:
                 return
-            method, raw_target, _, body = req
+            method, raw_target, headers, body = req
             path = urlsplit(raw_target).path
 
+            if method == "GET" and path == "/ws/shell":
+                if not is_websocket_upgrade(headers):
+                    await self._send_json(writer, 400, {"ok": False, "error": "Expected WebSocket Upgrade"})
+                    return
+                await self.gateway.handle_upgrade(reader, writer, headers)
+                return
+            if method == "GET" and path == "/api/shells":
+                await self._send_json(writer, 200, {"ok": True, "shells": self.gateway.snapshot()})
+                return
+            if method == "GET" and path == "/api/profiles":
+                if self.profile_manager is None:
+                    await self._send_json(
+                        writer,
+                        200,
+                        {"ok": False, "enabled": False, "error": "未启用多档管理"},
+                    )
+                    return
+                snap = self.session.state_snapshot()
+                cur = str(snap.get("profile_name") or "")
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "ok": True,
+                        "enabled": True,
+                        "current": cur,
+                        "active": self.profile_manager.get_active_env(),
+                        "profiles": [e.to_dict() for e in self.profile_manager.list_envs()],
+                    },
+                )
+                return
+            if method == "POST" and path == "/api/profiles":
+                if self.profile_manager is None:
+                    await self._send_json(writer, 200, {"ok": False, "error": "未启用多档管理"})
+                    return
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except ValueError:
+                    await self._send_json(writer, 400, {"ok": False, "error": "Invalid JSON body"})
+                    return
+                if not isinstance(payload, dict):
+                    await self._send_json(writer, 400, {"ok": False, "error": "Expected JSON object"})
+                    return
+                pm = self.profile_manager
+                action = str(payload.get("action") or "").strip().lower()
+                name = str(payload.get("name") or "").strip()
+                set_active = bool(payload.get("set_active", True))
+                try:
+                    if action == "switch":
+                        clean = validate_env_name(name)
+                        if not pm.env_exists(clean):
+                            raise FileNotFoundError(f"存档环境 '{clean}' 不存在")
+                        info = pm.set_active_env(clean) if set_active else pm.get_env_info(clean)
+                        self.session.switch_data_dir(info.path, profile_name=info.name)
+                        await self._send_json(writer, 200, {"ok": True, "profile": info.to_dict()})
+                        return
+                    if action == "create":
+                        src = str(payload.get("clone_from") or "").strip() or None
+                        info = pm.create_env(name, clone_from=src)
+                        if set_active:
+                            info = pm.set_active_env(info.name)
+                        self.session.switch_data_dir(info.path, profile_name=info.name)
+                        await self._send_json(writer, 200, {"ok": True, "profile": info.to_dict()})
+                        return
+                    if action == "remove":
+                        clean = validate_env_name(name)
+                        cur = str(self.session.state_snapshot().get("profile_name") or "")
+                        if clean == cur:
+                            await self._send_json(
+                                writer,
+                                200,
+                                {"ok": False, "error": "不能直接删除当前正在使用的档位，请先切换到其他档位"},
+                            )
+                            return
+                        removed = pm.remove_env(clean)
+                        if not removed:
+                            await self._send_json(
+                                writer,
+                                200,
+                                {"ok": False, "error": f"存档环境 '{clean}' 不存在"},
+                            )
+                            return
+                        await self._send_json(writer, 200, {"ok": True, "active": pm.get_active_env()})
+                        return
+                    await self._send_json(writer, 200, {"ok": False, "error": f"未知档位操作：{action}"})
+                    return
+                except (ValueError, FileExistsError, FileNotFoundError, ProfileInUseError) as exc:
+                    await self._send_json(writer, 200, {"ok": False, "error": str(exc)})
+                    return
             if method == "GET" and path == "/":
                 await self._handle_static(writer, "index.html")
                 return

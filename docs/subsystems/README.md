@@ -1,20 +1,22 @@
 # M-Agent v1 子系统机制文档索引
 
-本目录按**实际已落地的 v1 源码**（`src/m_agent/`）逐一说明无意识容器与六个平权异步子系统的运转机制。理论总纲与接口冻结规范见 [01 号架构规范](../architecture/01-system-architecture.md)。
+本目录按**实际已落地的 v1 源码**（`src/m_agent/`）逐一说明无意识容器、九个平权异步子系统以及本地 `Shell Gateway` 外壳网关的运转机制。理论总纲与接口冻结规范见 [01 号架构规范](../architecture/01-system-architecture.md)。
 
-> **唯一通信约定（INV-1）**：六个子系统之间**没有任何直接引用或方法调用**；跨模块交互有且仅有全局广播总线（`BroadcastPacket`）这一条只读通道。
+> **唯一通信约定（INV-1）**：九个子系统之间**没有任何直接引用或方法调用**；跨模块交互有且仅有全局广播总线（`BroadcastPacket`）这一条只读通道。
 
 ---
 
 ## 阅读顺序
 
 1. [00 · 无意识容器与阀门](00-container.md)（运转中枢：`evaluate` 循环、原子点火、`t_cross` 求解、`IDLE_SLEEP`、trace diff 与 `Calibrator` 钩子）
-2. [01 · 感官子系统（SensorySubsystem）](01-sensory.md)（外部刺激入口）
-3. [02 · 记忆子系统（MemorySubsystem）](02-memory.md)（自治编码、异步向量/关键词检索与条目级不应期）
-4. [03 · 意识流子系统（ConsciousnessSubsystem）](03-consciousness.md)（流式状态机、中断续写、念头切片与视野裁剪）
-5. [04 · 临时意图子系统（IntentionSubsystem）](04-intention.md)（分钟～小时级未竟任务、在途保鲜与线索点火）
+2. [01 · 感官子系统家族（文字 / 视觉 / 听觉）](01-sensory.md)（三个独立平权的外部刺激入口）
+3. [02 · 记忆子系统（MemorySubsystem v2）](02-memory.md)（结构化情景库、实体知识图谱、事件边界建构巩固、三态检索与审慎强化）
+4. [03 · 意识流子系统（ConsciousnessSubsystem）](03-consciousness.md)（起笔潜伏合流、流式状态机、中断续写、双层现实底座、私有短时工作记忆窗与 `<volition>` 刹车窗）
+5. [04 · 临时意图子系统（IntentionSubsystem）](04-intention.md)（分钟～小时级未竟任务、内生立项、进展伴随上台与线索点火）
 6. [05 · 长期倾向子系统（DriveSubsystem）](05-drive.md)（周～月级底色驱力与静夜自然唤醒）
-7. [06 · 动作子系统（ActionSubsystem）](06-action.md)（仅认领 `VOLITION` 与动作副本维护）
+7. [06 · 动作子系统（ActionSubsystem）](06-action.md)（仅认领 `VOLITION`、两阶段刹车守卫、多通道外显、在途/受阻副本与工具执行）
+8. [07 · 外壳网关（ShellGateway）](07-shell-gateway.md)（零依赖本地双向 WebSocket 网关、通道拓扑声明、失败回流与多壳并发协议）
+9. [08 · 行为准则与经验子系统（PolicySubsystem）](08-policy.md)（静默潜伏准则、权威防注入、刹车窗撞线拦截、短不应期与踩坑经验沉淀）
 
 ---
 
@@ -26,7 +28,7 @@
 | --- | --- | --- |
 | `signal_id` | `str` | 唯一标识，由 `BaseSubsystem._next_id()` 生成，格式 `"{source}:{seq}"` |
 | `source` | `str` | 所属子系统名称（如 `"sensory"`、`"consciousness"`） |
-| `kind` | `SignalKind` | 信号模态：`sensory_onset` / `memory_echo` / `efference_copy` / `thought` / `volition` / `episodic_intention` / `long_term_drive` / `custom` |
+| `kind` | `SignalKind` | 信号模态：`sensory_onset` / `memory_echo` / `efference_copy` / `thought` / `volition` / `episodic_intention` / `long_term_drive` / `policy_signal` / `custom` |
 | `onset_ms` | `int` | 当前活跃起点（单调毫秒）；推进刷新或线索重武装时会更新 |
 | `p0` | `float` | 初始在场痕迹强度 `[0, 1]` |
 | `u0` | `float` | 首次广播前的初始竞选张力 `[0, 1]` |
@@ -38,6 +40,8 @@
 | `payload` | `Any` | 可 JSON 序列化的 Mapping，约定至少含 `"text": str`（广播时被 `MappingProxyType` 冻结） |
 | `fired_count` | `int` | 已被容器广播放电的次数 |
 | `last_fired_ms` | `int \| None` | 最近一次广播放电时刻（ms） |
+
+广播冻结快照 `StageItemSnapshot` 亦只读暴露 `fired_count: int = 1`，反映该信号截至本次广播（含本次点火）的累计放电次数，供 `ActionSubsystem`、`PolicySubsystem` 与 `ConsciousnessSubsystem` 协同判定 `<volition>` 的预备态（`1`）与释放态（`>= 2`）。
 
 ---
 

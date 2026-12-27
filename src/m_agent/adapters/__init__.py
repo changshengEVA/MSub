@@ -1,6 +1,14 @@
 """External HTTP model and Gmail adapters (config, JSON client, Embedding, SSE, Gmail OAuth2)."""
 from m_agent.adapters.clock_tool import ClockTool, format_clock_reading
-from m_agent.adapters.config import Endpoint, GmailConfig, LabConfig, load_gmail_client_json, read_env
+from m_agent.adapters.config import (
+    Endpoint,
+    GmailConfig,
+    LabConfig,
+    QQShellConfig,
+    load_env_values,
+    load_gmail_client_json,
+    read_env,
+)
 from m_agent.adapters.embedding import EmbeddingClient
 from m_agent.adapters.gmail import GmailClient, GmailError, GmailOAuthManager, GmailToolSuite
 from m_agent.adapters.http_json import ModelAPIError, post_json
@@ -18,7 +26,9 @@ __all__ = [
     "LabConfig",
     "ModelAPIError",
     "OpenAIStreamBackend",
+    "QQShellConfig",
     "format_clock_reading",
+    "load_env_values",
     "load_gmail_client_json",
     "parse_sse_line",
     "parse_sse_lines",

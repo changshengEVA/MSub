@@ -21,13 +21,18 @@
 ## 3. 输入通道
 
 - **外部配置**：
-  - `set_sink(sink)`：注入动作输出回调 `sink(text, meta)`。在实验台 `LabSession` 中，`sink` 把动作写入 trace `ACTION_OUTPUT`（工具调用额外携带 `"tool": tool_name`）。
+  - `set_sink(sink)`：注入动作输出回调 `sink(text, meta)`。在 `LabSession` 中，`sink` 把动作写入 trace `ACTION_OUTPUT` 并分发给订阅者（如 `ShellGateway`），`meta` 中包含 `output_id`、可选 `channel` / `emotion` / `reply_to`（工具调用额外携带 `"tool": tool_name`）。
+  - **在途语音动作副本生命周期接口**（供 `ShellGateway` 根据外设回执维护）：
+    - `hold_speech_output(output_id, in_flight_tau_p_ms=30000.0)`：外设开始流式播放时延长/刷新 `EFFERENCE_COPY` 并标记 `in_flight=True`；
+    - `complete_speech_output(output_id, interrupted=..., spoken_text=...)`：播完后恢复短时衰减（`6s`）并标记 `delivered=True`；若中途被插嘴打断则改写 `EFFERENCE_COPY` 文本为实际已说出前缀；
+    - `fail_speech_output(output_id, reason)`：目标通道离线、未指定通道或外设回报 `status="failed"` 时将副本标为 `failed=True` 并写明目标通道（`（动作副本）向[channel]外显发送受阻：…`），配合网关向文字感官回流 `channel="system"` 且保留真实失败 `origin`。
+    - `get_speech_copy_info(output_id)`：供网关只读查询在途副本绑定的 `channel` 与 `focus_id`。
   - `set_tool_result_sink(sink)`：注入异步工具结果回流回调 `sink(tool_name, result_text, meta)`。实验台中转入 `SensorySubsystem.ingest(..., channel="tool")`，与其他感官刺激平权参与舞台联想、线索触发与情景记忆巩固。
   - `register_tool(name, handler)`：注册同步或异步工具函数 `handler(text, meta) -> Awaitable[str | None] | str | None`；实验台默认注册时钟工具 `"clock"`（见 [clock_tool.py](../../src/m_agent/adapters/clock_tool.py)）以及 Gmail 只读工具组 `"gmail_recent"` / `"gmail_search"` / `"gmail_read"` / `"gmail_thread"`（懒加载 OAuth 2.0 授权，详见 [gmail.py](../../src/m_agent/adapters/gmail.py)）。
 - **广播反应（`on_broadcast`）**：
   - `packet.focus.kind != SignalKind.VOLITION` → 直接返回；
-  - `packet.focus.kind == SignalKind.VOLITION` 且无 `tool` → 记录到 `self.outputs`、调用 `sink`、发射说话 `EFFERENCE_COPY`；
-  - `packet.focus.kind == SignalKind.VOLITION` 且有 `tool` → 记录到 `self.tool_calls`、调用 `sink(..., {**meta, "tool": tool_name})`、发射工具 `EFFERENCE_COPY`，并在 `ctx.spawn` 中异步执行对应 handler，异常捕获后仍经 `tool_result_sink` 回传可读错误信息。
+  - `packet.focus.kind == SignalKind.VOLITION` 且有 `tool` → 立即记录到 `self.tool_calls`、调用 `sink(..., {**meta, "tool": tool_name})`、发射工具 `EFFERENCE_COPY`，并在 `ctx.spawn` 中异步执行对应 handler，异常捕获后仍经 `tool_result_sink` 回传可读错误信息；
+  - `packet.focus.kind == SignalKind.VOLITION` 且无 `tool` → 先经过**两阶段刹车窗守卫**：若 `focus.is_unclosed and focus.fired_count < 2` 则暂不外发（等待蓄力期满）；并以有界集合 `_executed_volition_ids` 做幂等防重，释放后记录 `self.outputs`、调用 `sink` 并发射说话 `EFFERENCE_COPY`。
 
 ## 4. 运转流程
 
@@ -57,11 +62,9 @@
 - **Trace 事件**：`ACTION_OUTPUT`（由 `LabSession` sink 写入）、`SIGNAL_EMITTED`（`efference_copy`）、`SIGNAL_REMOVED`。
 - **实验台表现**：舞台左上玫红节点 `动作`（`#FB7185` / `#E11D48`）；心智长卷记为 `▶ 对外说出：…`；由于 `U < U_floor`，在柱状图上几乎始终贴近底部而 `P` 柱较高。
 
-## 8. v1 已知局限与待实验问题
+## 8. 已知局限与待实验问题
 
-- **仅支持文本输出**：尚未对接外部壳（如 Open-LLM-VTuber TTS / Live2D）或真实工具执行器；
-- **没有“执行受阻 / 动作失败”回流**：一旦 `VOLITION` 广播即视为瞬间说出，没有在途动作维持与中途被打断/失败回传；
-- **没有重传入自听**：自己说出的内容不会再经 `SensorySubsystem` 回到舞台（留给 v2 `world_sync`）。
+- **未接入真实物理自听（reafference audio）**：自己说出的内容目前仅通过 `EFFERENCE_COPY`（含播放/打断/失败状态）留在舞台上，不经麦克风重传入自听。
 
 ## 9. 代码索引
 

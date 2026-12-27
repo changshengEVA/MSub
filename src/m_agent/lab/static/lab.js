@@ -7,12 +7,15 @@
   const THETA_MAX = DEFAULT_PARAMS.theta_max;
 
   const SUBSYSTEMS = [
-    { key: "sensory",       label: "感官",     shortLabel: "感官", dark: "#22D3EE", light: "#0891B2" },
-    { key: "memory",        label: "记忆",     shortLabel: "记忆", dark: "#34D399", light: "#059669" },
-    { key: "consciousness", label: "意识流",   shortLabel: "意识", dark: "#A78BFA", light: "#7C3AED" },
-    { key: "intention",     label: "临时意图", shortLabel: "意图", dark: "#60A5FA", light: "#2563EB" },
-    { key: "drive",         label: "长期倾向", shortLabel: "倾向", dark: "#FBBF24", light: "#D97706" },
-    { key: "action",        label: "动作",     shortLabel: "动作", dark: "#FB7185", light: "#E11D48" },
+    { key: "sensory",        label: "文字感官", shortLabel: "文字", dark: "#22D3EE", light: "#0891B2" },
+    { key: "sensory_vision", label: "视觉感官", shortLabel: "视觉", dark: "#38BDF8", light: "#0284C7" },
+    { key: "sensory_audio",  label: "听觉感官", shortLabel: "听觉", dark: "#2DD4BF", light: "#0D9488" },
+    { key: "memory",         label: "记忆",     shortLabel: "记忆", dark: "#34D399", light: "#059669" },
+    { key: "consciousness",  label: "意识流",   shortLabel: "意识", dark: "#A78BFA", light: "#7C3AED" },
+    { key: "intention",      label: "临时意图", shortLabel: "意图", dark: "#60A5FA", light: "#2563EB" },
+    { key: "policy",         label: "行为准则", shortLabel: "准则", dark: "#F472B6", light: "#DB2777" },
+    { key: "drive",          label: "长期倾向", shortLabel: "倾向", dark: "#FBBF24", light: "#D97706" },
+    { key: "action",         label: "动作",     shortLabel: "动作", dark: "#FB7185", light: "#E11D48" },
   ];
   const SYS_MAP = Object.fromEntries(SUBSYSTEMS.map((s) => [s.key, s]));
 
@@ -398,7 +401,7 @@
     const radiusOf = (u) => R_out - Math.max(0, Math.min(1, u)) * (R_out - R_in);
     const nodes = {};
     SUBSYSTEMS.forEach((s, idx) => {
-      const ang = -Math.PI / 2 + (idx * Math.PI * 2) / 6;
+      const ang = -Math.PI / 2 + (idx * Math.PI * 2) / SUBSYSTEMS.length;
       nodes[s.key] = {
         x: cx + Math.cos(ang) * R_node,
         y: cy + Math.sin(ang) * R_node,
@@ -830,7 +833,7 @@
     const theta = mirror.calcTheta(vt);
 
     const pool = mirror.allSignals.filter(
-      (s) => (s.kind === "intention" || s.kind === "drive") && mirror.aliveAt(s, vt)
+      (s) => (s.kind === "intention" || s.kind === "policy" || s.kind === "drive") && mirror.aliveAt(s, vt)
     );
     if (pool.length === 0) {
       poolListEl.innerHTML = `<p class="text-[var(--muted-foreground)]">此时刻无活跃临时意图或长期倾向</p>`;
@@ -1436,7 +1439,7 @@
     const barPlotH = Math.max(60, bh - barPadT - barPadB);
     const yOf = (v) => barPlotY + (1 - Math.max(0, Math.min(1, v))) * barPlotH;
 
-    const groupW = barPlotW / 7;
+    const groupW = barPlotW / (SUBSYSTEMS.length + 1);
     const singleBarW = Math.max(6, Math.min(18, groupW * 0.30));
     const innerGap = Math.max(2, Math.min(5, groupW * 0.08));
 
@@ -1539,9 +1542,9 @@
       hitGroups.push({ type: "sys", sys: s, x0: gx0, x1: gx0 + groupW });
     });
 
-    // 第 7 组：Θ构成堆叠柱
+    // 第 9 组：Θ构成堆叠柱
     {
-      const gx0 = barPlotX + 6 * groupW;
+      const gx0 = barPlotX + SUBSYSTEMS.length * groupW;
       const gcx = gx0 + groupW / 2;
       const stackW = Math.max(12, Math.min(28, groupW * 0.52));
       const sx = gcx - stackW / 2;
@@ -1932,7 +1935,7 @@
       const sx = timeToX(s.createdAt, ws, we);
       if (s.kind === "sensory" || s.kind === "intention") {
         tctx.save();
-        tctx.fillStyle = s.kind === "intention" ? sysColor("intention") : sysColor("sensory");
+        tctx.fillStyle = s.kind === "intention" ? sysColor("intention") : (sysColor(s.sys) || sysColor("sensory"));
         tctx.translate(sx, yIn);
         tctx.rotate(Math.PI / 4);
         tctx.fillRect(-3.6, -3.6, 7.2, 7.2);
@@ -1965,7 +1968,7 @@
       return endT >= ws && s.createdAt <= maxSampleEnd;
     });
     const drawSigs = inWinSignals.length > 60
-      ? inWinSignals.filter((s) => s.kind === "drive" || s.kind === "intention").concat(inWinSignals.slice(-45))
+      ? inWinSignals.filter((s) => s.kind === "drive" || s.kind === "intention" || s.kind === "policy").concat(inWinSignals.slice(-45))
       : inWinSignals;
 
     const drawSigCurve = (sig, isP) => {

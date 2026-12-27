@@ -273,3 +273,259 @@ def test_background_chat_runtime_profiles_and_no_default_drive(tmp_path: Path) -
         assert all(p["name"] != "日常2" for p in listed["profiles"])
     finally:
         runtime.stop()
+
+
+def test_project_trace_for_chat_multi_channel_isolation() -> None:
+    # Local chat_desktop dialog and replies remain primary user/agent bubbles.
+    r_local_in = TraceRecord(
+        1,
+        "SIGNAL_EMITTED",
+        100,
+        {
+            "kind": "sensory_onset",
+            "payload": {"channel": "dialog", "origin": "chat_desktop", "sender_name": "主人", "text": "桌面你好"},
+        },
+    )
+    assert project_trace_for_chat(r_local_in, local_channel="chat_desktop") == {
+        "seq": 1,
+        "t": 100,
+        "role": "user",
+        "text": "桌面你好",
+    }
+
+    r_local_out = TraceRecord(2, "ACTION_OUTPUT", 200, {"text": "在电脑前呢", "channel": "chat_desktop"})
+    assert project_trace_for_chat(r_local_out, local_channel="chat_desktop") == {
+        "seq": 2,
+        "t": 200,
+        "role": "agent",
+        "text": "在电脑前呢",
+    }
+
+    # External QQ dialog/env/action_output fold into role="inner" with clear tags.
+    r_qq_in = TraceRecord(
+        3,
+        "SIGNAL_EMITTED",
+        300,
+        {
+            "kind": "sensory_onset",
+            "payload": {"channel": "dialog", "origin": "im_qq", "sender_name": "主人", "text": "手机发来的"},
+        },
+    )
+    assert project_trace_for_chat(r_qq_in, local_channel="chat_desktop") == {
+        "seq": 3,
+        "t": 300,
+        "role": "inner",
+        "tag": "外部·im_qq",
+        "text": "主人: 手机发来的",
+    }
+
+    r_grp_env = TraceRecord(
+        4,
+        "SIGNAL_EMITTED",
+        400,
+        {
+            "kind": "sensory_onset",
+            "payload": {"channel": "env", "origin": "im_qq_g90001", "sender_name": "群友", "text": "晚上好"},
+        },
+    )
+    assert project_trace_for_chat(r_grp_env, local_channel="chat_desktop") == {
+        "seq": 4,
+        "t": 400,
+        "role": "inner",
+        "tag": "环境·im_qq_g90001",
+        "text": "群友: 晚上好",
+    }
+
+    r_qq_out = TraceRecord(5, "ACTION_OUTPUT", 500, {"text": "回QQ私聊", "channel": "im_qq"})
+    assert project_trace_for_chat(r_qq_out, local_channel="chat_desktop") == {
+        "seq": 5,
+        "t": 500,
+        "role": "inner",
+        "tag": "发往·im_qq",
+        "text": "回QQ私聊",
+    }
+
+
+def test_chat_auto_attaches_to_running_serve_and_routes_across_multiple_shells(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+    from m_agent.lab import LabServer, LabSession
+    from m_agent.shells import GatewayShellClient
+
+    pm = ProfileManager(tmp_path / "data")
+    main_info = pm.resolve_for_chat("main")
+
+    ready = threading.Event()
+    stop_evt_box: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+    qq_received: list[dict] = []
+    srv_box: dict[str, LabServer] = {}
+    sess_box: dict[str, LabSession] = {}
+    qq_box: dict[str, GatewayShellClient] = {}
+
+    class _CrossChannelBackend:
+        async def stream(self, request):
+            origin = str(request.focus.payload.get("origin") or "")
+            if origin == "im_qq_g90001":
+                yield '<volition channel="chat_desktop">群里不方便说，发到电脑窗口告诉你</volition>'
+            elif origin == "im_qq":
+                yield '<volition channel="im_qq">QQ私聊收到啦</volition>'
+            else:
+                yield '<volition channel="chat_desktop">桌面收到啦</volition>'
+
+    def _run_serve_thread() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        stop_ev = asyncio.Event()
+        stop_evt_box["srv"] = (loop, stop_ev)
+
+        async def _main() -> None:
+            session = await LabSession.create(
+                LabConfig(),
+                backend="template",
+                memory="keyword",
+                data_dir=main_info.path,
+                profile_name="main",
+                env_random=False,
+                seed_default_drive=False,
+            )
+            session.consciousness._backend = _CrossChannelBackend()
+            server = LabServer(session, host="127.0.0.1", port=0, profile_manager=pm)
+            await server.start()
+            srv_box["server"] = server
+            sess_box["session"] = session
+
+            gw_url = f"ws://127.0.0.1:{server.bound_port}/ws/shell"
+
+            async def _on_qq_out(frame: dict) -> None:
+                qq_received.append(frame)
+
+            qq_cli = GatewayShellClient(
+                gw_url,
+                channels={"im_qq": "QQ私聊（主人）", "im_qq_g90001": "QQ群（90001）"},
+                channel_meta={
+                    "im_qq": {"scope": "private"},
+                    "im_qq_g90001": {"scope": "group"},
+                },
+                modalities=("text",),
+                on_action_output=_on_qq_out,
+                log=lambda _m: None,
+            )
+            qq_box["cli"] = qq_cli
+            qq_task = asyncio.create_task(qq_cli.run_forever())
+            await asyncio.wait_for(qq_cli.connected_event.wait(), timeout=3.0)
+            ready.set()
+            try:
+                await stop_ev.wait()
+            finally:
+                await qq_cli.close()
+                qq_task.cancel()
+                await asyncio.gather(qq_task, return_exceptions=True)
+                await server.close()
+
+        loop.run_until_complete(_main())
+        loop.close()
+
+    t = threading.Thread(target=_run_serve_thread, daemon=True)
+    t.start()
+    assert ready.wait(timeout=5.0)
+
+    runtime = BackgroundChatRuntime(
+        LabConfig(),
+        data_dir=main_info.path,
+        profile_name="main",
+        attach_mode="auto",
+    )
+    try:
+        bridge = runtime.start()
+        assert runtime.is_attached is True
+        assert runtime.session is None
+        init = bridge.get_init()
+        assert init["attached"] is True
+        assert init["channel"] == "chat_desktop"
+        assert init["profiles_enabled"] is True
+
+        server = srv_box["server"]
+        assert set(server.gateway.online_channels.keys()) == {"chat_desktop", "im_qq", "im_qq_g90001"}
+        assert server.gateway.reality_state["channel_meta"]["chat_desktop"]["scope"] == "private"
+
+        # Remote list_profiles works over HTTP /api/profiles.
+        profs = bridge.list_profiles()
+        assert profs["ok"] is True and profs["current"] == "main"
+
+        collected = []
+        last_seq = 0
+
+        def _wait_until(pred, timeout: float = 6.0) -> None:
+            nonlocal last_seq
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                res = bridge.poll_events(last_seq, init["session_id"])
+                collected.extend(res["events"])
+                last_seq = res["last_seq"]
+                if pred():
+                    return
+                time.sleep(0.05)
+            raise AssertionError("Timed out waiting for expected multi-shell routed event")
+
+        # 1) chat_desktop message -> replied on chat_desktop only.
+        assert bridge.send_message("桌面测试")["ok"] is True
+        _wait_until(lambda: any(e["role"] == "agent" and "桌面收到啦" in e["text"] for e in collected))
+
+        # 2) im_qq private message -> replied on im_qq only, projected as inner in chat_desktop.
+        srv_loop, _ = stop_evt_box["srv"]
+        qq_cli = qq_box["cli"]
+        asyncio.run_coroutine_threadsafe(
+            qq_cli.send_sensory(
+                {
+                    "modality": "text",
+                    "stimulus_kind": "dialog",
+                    "origin": "im_qq",
+                    "text": "手机测试",
+                    "meta": {"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
+                },
+                wait_ack=True,
+            ),
+            srv_loop,
+        ).result(timeout=3.0)
+        _wait_until(
+            lambda: any(m["channel"] == "im_qq" and "QQ私聊收到啦" in m["text"] for m in qq_received)
+            and any(e["role"] == "inner" and e["tag"] == "发往·im_qq" and "QQ私聊收到啦" in e["text"] for e in collected)
+        )
+
+        # 3) group message -> backend chooses cross-channel reply to chat_desktop!
+        asyncio.run_coroutine_threadsafe(
+            qq_cli.send_sensory(
+                {
+                    "modality": "text",
+                    "stimulus_kind": "dialog",
+                    "origin": "im_qq_g90001",
+                    "text": "群里提问",
+                    "meta": {"platform": "qq", "channel_scope": "group", "sender_name": "群友", "sender_role": "member", "mentioned_self": True},
+                },
+                wait_ack=True,
+            ),
+            srv_loop,
+        ).result(timeout=3.0)
+        _wait_until(lambda: any(e["role"] == "agent" and "群里不方便说" in e["text"] for e in collected))
+
+        assert any(e["role"] == "user" and e["text"] == "桌面测试" for e in collected)
+        assert any(e["role"] == "agent" and "桌面收到啦" in e["text"] for e in collected)
+        assert any(e["role"] == "agent" and "群里不方便说" in e["text"] for e in collected)
+        assert any(e["role"] == "inner" and e["tag"] == "外部·im_qq" and "手机测试" in e["text"] for e in collected)
+        assert any(e["role"] == "inner" and e["tag"] == "发往·im_qq" and "QQ私聊收到啦" in e["text"] for e in collected)
+        assert [m["channel"] for m in qq_received] == ["im_qq"]
+        assert not any(m["channel"] == "im_qq_g90001" for m in qq_received)
+
+        # Closing chat_desktop detaches cleanly while serve + im_qq remain online.
+        runtime.stop()
+        deadline2 = time.monotonic() + 2.0
+        while time.monotonic() < deadline2 and "chat_desktop" in server.gateway.online_channels:
+            time.sleep(0.05)
+        assert "chat_desktop" not in server.gateway.online_channels
+        assert set(server.gateway.online_channels.keys()) == {"im_qq", "im_qq_g90001"}
+    finally:
+        runtime.stop()
+        if "srv" in stop_evt_box:
+            srv_loop, stop_ev = stop_evt_box["srv"]
+            srv_loop.call_soon_threadsafe(stop_ev.set)
+        t.join(timeout=5.0)

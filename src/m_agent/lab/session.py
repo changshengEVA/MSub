@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+import os
 from pathlib import Path
 from typing import Any
 import uuid
@@ -10,7 +11,12 @@ import uuid
 from m_agent.adapters import ClockTool, EmbeddingClient, GmailToolSuite, LabConfig, OpenAIStreamBackend
 from m_agent.contracts.clock import CancelHandle
 from m_agent.core import RealTimeAsyncClock, TraceLog, TraceRecord, UnconsciousContainer, ValveParams
-from m_agent.profiles import MAX_PERSONA_CHARS, PERSONA_FILENAME, load_persona_from_dir
+from m_agent.profiles import (
+    MAX_PERSONA_CHARS,
+    PERSONA_FILENAME,
+    BrainInstanceLock,
+    load_persona_from_dir,
+)
 from m_agent.lab.tracks import (
     RandomEnvTrack,
     list_builtin_tracks,
@@ -20,17 +26,26 @@ from m_agent.lab.tracks import (
 )
 from m_agent.subsystems import (
     ActionSubsystem,
+    AuditorySensorySubsystem,
     ConsciousnessSubsystem,
     DriveSubsystem,
     EmbeddingMemoryStore,
     EmbeddingRelevanceScorer,
+    EntityKnowledgeGraph,
     IntentionSubsystem,
     KeywordMemoryStore,
     LLMClosureJudge,
+    LLMConflictJudge,
+    LLMConsolidator,
+    LLMIntentionExtractor,
+    LLMPolicyExtractor,
     MemorySubsystem,
-    SensorySubsystem,
+    PolicySubsystem,
+    RuleConsolidator,
     SqliteMarkdownArchiveStore,
     TemplateBackend,
+    TextSensorySubsystem,
+    VisualSensorySubsystem,
 )
 
 START_SIM_MS = 21 * 3_600_000 + 40 * 60_000  # Day 1 21:40:00
@@ -52,10 +67,13 @@ class LabSession:
         shared_gmail_dir: str | Path | None = None,
         persona: str | None = None,
         fallback_persona_root: str | Path | None = None,
+        env_path: str | Path | None = None,
+        auto_backend: bool = False,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
         self._config = config
         self._requested_backend = backend
+        self._auto_backend = bool(auto_backend)
         self._requested_memory = memory
         self._data_dir = Path(data_dir)
         self._loop = loop
@@ -66,6 +84,7 @@ class LabSession:
         self._fallback_persona_root: Path | None = (
             Path(fallback_persona_root) if fallback_persona_root is not None else None
         )
+        self._env_path: Path | None = Path(env_path) if env_path is not None else None
 
         self._session_id: str = ""
         self._backend_label: str = ""
@@ -73,22 +92,38 @@ class LabSession:
         self._env_random_enabled: bool = bool(env_random)
         self._reset_listeners: list[Callable[[], None]] = []
         self._trace_listeners: list[Callable[[TraceRecord], None]] = []
+        self._action_listeners: list[Callable[[str, dict[str, Any]], None]] = []
+        self._available_channels: dict[str, str] = {}
+        self._reality_state: dict[str, Any] = {}
         self._track_handles: list[CancelHandle] = []
         self._track_refs: dict[str, str] = {}
 
         self.clock: RealTimeAsyncClock
         self.trace: TraceLog
-        self.sensory: SensorySubsystem
+        self.sensory: TextSensorySubsystem
+        self.visual_sensory: VisualSensorySubsystem
+        self.auditory_sensory: AuditorySensorySubsystem
         self.archive: SqliteMarkdownArchiveStore
+        self.knowledge_graph: EntityKnowledgeGraph
         self.memory: MemorySubsystem
         self.consciousness: ConsciousnessSubsystem
         self.intention: IntentionSubsystem
+        self.policy: PolicySubsystem
         self.drive: DriveSubsystem
         self.action: ActionSubsystem
         self.container: UnconsciousContainer
         self.env_track: RandomEnvTrack
 
-        self._build_runtime()
+        self._endpoint_info: dict[str, Any] | None = None
+        self._brain_lock: BrainInstanceLock | None = BrainInstanceLock.acquire(
+            self._data_dir, profile_name=self._profile_name
+        )
+        try:
+            self._build_runtime()
+        except BaseException:
+            self._brain_lock.release()
+            self._brain_lock = None
+            raise
 
     @classmethod
     async def create(
@@ -104,6 +139,8 @@ class LabSession:
         shared_gmail_dir: str | Path | None = None,
         persona: str | None = None,
         fallback_persona_root: str | Path | None = None,
+        env_path: str | Path | None = None,
+        auto_backend: bool = False,
     ) -> LabSession:
         # Always construct RealTimeAsyncClock inside the running event loop.
         loop = asyncio.get_running_loop()
@@ -118,11 +155,16 @@ class LabSession:
             shared_gmail_dir=shared_gmail_dir,
             persona=persona,
             fallback_persona_root=fallback_persona_root,
+            env_path=env_path,
+            auto_backend=auto_backend,
             loop=loop,
         )
 
     def _resolve_backend(self) -> tuple[Any, str]:
-        if self._requested_backend == "llm":
+        choice = self._requested_backend
+        if self._auto_backend:
+            choice = "llm" if self._config.llm is not None else "template"
+        if choice == "llm":
             if self._config.llm is None:
                 raise ValueError("LLM backend requested but M_AGENT_LLM_* is not completely configured in .env")
             return OpenAIStreamBackend(self._config.llm), f"LLM 流式 ({self._config.llm.model})"
@@ -151,18 +193,39 @@ class LabSession:
         for listener in tuple(self._trace_listeners):
             self.trace.subscribe(listener)
 
-        self.sensory = SensorySubsystem()
+        self.sensory = TextSensorySubsystem()
+        self.visual_sensory = VisualSensorySubsystem()
+        self.auditory_sensory = AuditorySensorySubsystem()
         self.archive = SqliteMarkdownArchiveStore(
             self._data_dir / "memory" / "archive.sqlite",
             self._data_dir / "memory" / "archive",
         )
-        self.memory = MemorySubsystem(mem_store, archive=self.archive)
+        self.knowledge_graph = EntityKnowledgeGraph(
+            path=self._data_dir / "memory" / "knowledge_graph.json"
+        )
+        is_llm_backend = isinstance(backend_impl, OpenAIStreamBackend) and self._config.llm is not None
+        consolidator = (
+            LLMConsolidator(self._config.llm)
+            if is_llm_backend and self._config.llm is not None
+            else RuleConsolidator()
+        )
+        self.memory = MemorySubsystem(
+            mem_store,
+            graph=self.knowledge_graph,
+            consolidator=consolidator,
+            archive=self.archive,
+        )
         resolved_persona = (
             self._explicit_persona.strip()
             if self._explicit_persona is not None
             else load_persona_from_dir(self._data_dir, fallback_root=self._fallback_persona_root)
         )
-        self.consciousness = ConsciousnessSubsystem(backend_impl, persona=resolved_persona)
+        self.consciousness = ConsciousnessSubsystem(
+            backend_impl,
+            persona=resolved_persona,
+            available_channels=self._available_channels,
+            reality_state=self._reality_state,
+        )
 
         scorer = None
         if isinstance(mem_store, EmbeddingMemoryStore) and self._config.embedding is not None:
@@ -170,14 +233,40 @@ class LabSession:
                 EmbeddingClient(self._config.embedding, dimensions=self._config.embedding_dimensions)
             )
         judge = None
-        if self._requested_backend == "llm" and self._config.llm is not None:
+        intention_extractor = None
+        policy_extractor = None
+        conflict_judge = None
+        if is_llm_backend and self._config.llm is not None:
             judge = LLMClosureJudge(self._config.llm)
+            intention_extractor = LLMIntentionExtractor(self._config.llm)
+            policy_extractor = LLMPolicyExtractor(self._config.llm)
+            conflict_judge = LLMConflictJudge(self._config.llm)
 
-        self.intention = IntentionSubsystem(scorer=scorer, judge=judge)
+        self.intention = IntentionSubsystem(
+            scorer=scorer,
+            judge=judge,
+            extractor=intention_extractor,
+        )
+        self.policy = PolicySubsystem(
+            scorer=scorer,
+            extractor=policy_extractor,
+            conflict_judge=conflict_judge,
+            reality_state=self._reality_state,
+            path=self._data_dir / "memory" / "policies.json",
+        )
         self.drive = DriveSubsystem(scorer=scorer, judge=judge)
 
         def _action_sink(text: str, meta: dict[str, Any]) -> None:
             self.trace.record("ACTION_OUTPUT", self.clock.now_ms(), {"text": text, **meta})
+            for listener in tuple(self._action_listeners):
+                try:
+                    listener(text, dict(meta))
+                except Exception as exc:
+                    self.trace.record(
+                        "SUBSYSTEM_ERROR",
+                        self.clock.now_ms(),
+                        {"source": "action_listener", "error": f"{type(exc).__name__}: {exc}"},
+                    )
 
         def _tool_result_sink(tool_name: str, result_text: str, meta: dict[str, Any]) -> None:
             self.trace.record(
@@ -208,10 +297,24 @@ class LabSession:
 
         self.container = UnconsciousContainer(
             self.clock,
-            [self.sensory, self.memory, self.consciousness, self.intention, self.drive, self.action],
+            [
+                self.sensory,
+                self.visual_sensory,
+                self.auditory_sensory,
+                self.memory,
+                self.consciousness,
+                self.intention,
+                self.policy,
+                self.drive,
+                self.action,
+            ],
             params=ValveParams(),
             trace=self.trace,
         )
+
+        # Surface any restored dormant policies in trace / Lab UI immediately.
+        if self.policy.observe_envelopes(self.clock.now_ms()):
+            self.container.request_evaluate()
 
         # Seed the default long-term drive matching the prototype starting state (lab mode).
         if self._seed_default_drive:
@@ -274,11 +377,45 @@ class LabSession:
 
         return _unsub
 
+    def subscribe_action_output(self, cb: Callable[[str, dict[str, Any]], None]) -> Callable[[], None]:
+        self._action_listeners.append(cb)
+
+        def _unsub() -> None:
+            try:
+                self._action_listeners.remove(cb)
+            except ValueError:
+                pass
+
+        return _unsub
+
+    def set_available_channels(
+        self,
+        channels: Mapping[str, str] | None,
+        *,
+        reality_state: Mapping[str, Any] | None = None,
+    ) -> None:
+        normalized: dict[str, str] = {}
+        if channels:
+            for k, v in channels.items():
+                ck = str(k or "").strip().lower()
+                if ck:
+                    normalized[ck] = str(v or "").strip()
+        self._available_channels = normalized
+        if reality_state is not None:
+            self._reality_state = dict(reality_state)
+        self.consciousness.set_available_channels(self._available_channels)
+        if reality_state is not None and hasattr(self.consciousness, "set_reality_state"):
+            self.consciousness.set_reality_state(self._reality_state)
+        if reality_state is not None and hasattr(self, "policy"):
+            self.policy.set_reality_state(self._reality_state)
+
     def state_snapshot(self) -> dict[str, Any]:
         return {
             "session_id": self._session_id,
             "profile_name": self._profile_name,
             "has_persona": bool(self.consciousness.persona),
+            "available_channels": dict(self._available_channels),
+            "reality_state": dict(self._reality_state),
             "start_ms": START_SIM_MS,
             "now_ms": self.clock.now_ms(),
             "speed": self.clock.speed,
@@ -401,9 +538,39 @@ class LabSession:
     def _close_signal(self, signal_id: str) -> bool:
         if signal_id.startswith("intention:"):
             return self.intention.close(signal_id)
+        if signal_id.startswith("policy:"):
+            return self.policy.close(signal_id)
         if signal_id.startswith("drive:"):
             return self.drive.close(signal_id)
-        return self.intention.close(signal_id) or self.drive.close(signal_id)
+        return self.intention.close(signal_id) or self.policy.close(signal_id) or self.drive.close(signal_id)
+
+    def publish_endpoint(
+        self,
+        *,
+        host: str,
+        port: int,
+        lab_url: str,
+        gateway_url: str,
+    ) -> None:
+        self._endpoint_info = {
+            "host": str(host),
+            "port": int(port),
+            "lab_url": str(lab_url),
+            "gateway_url": str(gateway_url),
+        }
+        self._sync_brain_info()
+
+    def _sync_brain_info(self) -> None:
+        if self._brain_lock is None or self._endpoint_info is None:
+            return
+        self._brain_lock.write_info(
+            {
+                "pid": os.getpid(),
+                "profile_name": self._profile_name,
+                "session_id": self._session_id,
+                **self._endpoint_info,
+            }
+        )
 
     def reset(self) -> dict[str, Any]:
         self._cancel_tracks()
@@ -412,6 +579,7 @@ class LabSession:
         self.clock.close()
         self.trace.close_sink()
         self._build_runtime()
+        self._sync_brain_info()
         for cb in tuple(self._reset_listeners):
             cb()
         return {"ok": True, "state": self.state_snapshot()}
@@ -424,12 +592,22 @@ class LabSession:
         env_random: bool | None = None,
         seed_default_drive: bool | None = None,
     ) -> dict[str, Any]:
-        self._data_dir = Path(data_dir)
-        self._profile_name = (str(profile_name).strip() or None) if profile_name else None
+        new_dir = Path(data_dir)
+        new_prof = (str(profile_name).strip() or None) if profile_name else None
+        if os.path.normcase(str(new_dir.resolve())) != os.path.normcase(str(self._data_dir.resolve())):
+            # Acquire target lock BEFORE releasing current lock so a collision leaves current session intact.
+            new_lock = BrainInstanceLock.acquire(new_dir, profile_name=new_prof)
+            if self._brain_lock is not None:
+                self._brain_lock.release()
+            self._brain_lock = new_lock
+        self._data_dir = new_dir
+        self._profile_name = new_prof
         if env_random is not None:
             self._env_random_enabled = bool(env_random)
         if seed_default_drive is not None:
             self._seed_default_drive = bool(seed_default_drive)
+        if self._env_path is not None:
+            self._config = LabConfig.load(self._env_path, profile_dir=self._data_dir)
         return self.reset()
 
     def handle_command(self, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -439,14 +617,33 @@ class LabSession:
                 text = str(cmd.get("text", "")).strip()
                 if not text:
                     return {"ok": False, "error": "对话内容不能为空"}
-                env = self.sensory.ingest(text, channel="dialog")
+                origin = str(cmd.get("origin", "")).strip() or None
+                env = self.sensory.ingest(text, channel="dialog", origin=origin)
                 return {"ok": True, "signal_id": env.signal_id}
 
             if action == "env":
                 text = str(cmd.get("text", "")).strip()
                 if not text:
                     return {"ok": False, "error": "环境事件不能为空"}
-                env = self.sensory.ingest(text, channel="env")
+                origin = str(cmd.get("origin", "")).strip() or None
+                env = self.sensory.ingest(text, channel="env", origin=origin)
+                return {"ok": True, "signal_id": env.signal_id}
+
+            if action == "visual":
+                text = str(cmd.get("text", "")).strip()
+                if not text:
+                    return {"ok": False, "error": "视觉事件不能为空"}
+                origin = str(cmd.get("origin", "")).strip() or None
+                env = self.visual_sensory.ingest(text, origin=origin)
+                return {"ok": True, "signal_id": env.signal_id}
+
+            if action == "audio":
+                text = str(cmd.get("text", "")).strip()
+                if not text:
+                    return {"ok": False, "error": "听觉事件不能为空"}
+                origin = str(cmd.get("origin", "")).strip() or None
+                emotion_hint = str(cmd.get("emotion_hint", "")).strip() or None
+                env = self.auditory_sensory.ingest(text, origin=origin, emotion_hint=emotion_hint)
                 return {"ok": True, "signal_id": env.signal_id}
 
             if action == "work_error":
@@ -478,6 +675,23 @@ class LabSession:
                     return {"ok": False, "error": "长期关切不能为空"}
                 offset = int(cmd.get("last_fired_offset_ms", 0))
                 env = self.drive.add(text, last_fired_offset_ms=offset)
+                return {"ok": True, "signal_id": env.signal_id}
+
+            if action == "add_policy":
+                rule = str(cmd.get("rule") or cmd.get("text") or "").strip()
+                if not rule:
+                    return {"ok": False, "error": "行为准则不能为空"}
+                scope_ch = str(cmd.get("scope_channel") or "").strip() or None
+                scope_type = str(cmd.get("scope_type") or "").strip() or None
+                action_ban = str(cmd.get("action_ban") or ("speak" if (scope_ch or scope_type) else "general")).strip()
+                kind = str(cmd.get("kind") or "constraint").strip()
+                env = self.policy.add(
+                    rule,
+                    scope_channel=scope_ch,
+                    scope_type=scope_type,
+                    action_ban=action_ban,
+                    kind=kind,
+                )
                 return {"ok": True, "signal_id": env.signal_id}
 
             if action == "add_memory":
@@ -573,8 +787,13 @@ class LabSession:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def close(self) -> None:
-        self._cancel_tracks()
-        self.env_track.cancel()
-        self.archive.close()
-        self.clock.close()
-        self.trace.close_sink()
+        try:
+            self._cancel_tracks()
+            self.env_track.cancel()
+            self.archive.close()
+            self.clock.close()
+            self.trace.close_sink()
+        finally:
+            if self._brain_lock is not None:
+                self._brain_lock.release()
+                self._brain_lock = None

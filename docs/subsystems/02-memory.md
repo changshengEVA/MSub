@@ -1,74 +1,46 @@
-# 02 · 记忆子系统（`MemorySubsystem`）
+# 02 · 记忆子系统（`MemorySubsystem` v2）
 
 ## 1. 定位与职责
 
-`MemorySubsystem` 承担自治编码与非阻塞异步联想检索：收到广播后不阻塞容器，而是在独立协程里检索历史记忆，命中后延迟至少 `min_latency_ms` 再以 `MEMORY_ECHO` 投回舞台；同时对每条记忆维护条目级不应期，防止同一条记忆在静夜或回声链中无限复读。对应架构文档 [§4.3](../architecture/01-system-architecture.md#43-异步记忆子系统memorysubsystem)。
+在短时工作记忆（`WorkingMemoryBuffer`）、在途任务进度（`IntentionSubsystem`）与短期行为准则（`PolicySubsystem`）各司其职后，`MemorySubsystem` 回归纯粹的**长期回溯记忆**：由**结构化情景事件库**（`EpisodicEvent`）、严格分离的**实体知识图谱**（`EntityKnowledgeGraph`）、**事件边界建构式巩固器**（`Consolidator`）与**三态运转检索 + 审慎提取强化**组成，全链路经由全局广播总线 `BroadcastBus` 与意识流 `250 ms` 起笔潜伏期自然合流（严守 `INV-1 ~ INV-4`）。
 
-## 2. 产出的信号
+> **存储铁律**：事件绝不存图谱；实体、别名、稳定属性与实体间稳定关系才存图谱，并以轻量 `evidence_ids` 指针回指情景 `event_id`。`on_broadcast` 绝不绕过巩固器直接写图谱。
 
-参数定义见 [memory.py](../../src/m_agent/subsystems/memory.py#L204-L315)：
+## 2. 双存储底座与模块结构
 
-| `kind` | `p0` | `u0` | `τP` | `τR` | `κ` | 计入短时现场 | `payload` 字段 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `memory_echo` | `0.70` | `0.30 + 0.55 × clamp((score - thr) / (1 - thr), 0, 1)` | `20000 ms` | `1000 ms` | `0.0` | `True` | `text`（带 `（记忆回声）` 前缀）, `raw_text`, `entry_id`, `score`, `reply_to`, 可选 `archive_id` |
+- **情景事件库**（[memory_episodic.py](../../src/m_agent/subsystems/memory_episodic.py)）：
+  - `EpisodicEvent` 字段：`event_id`、`created_ms`、`channel`、`entities`、`fact`（第三人称纯净客观事实）、`tone`（情绪/主观底色，与 `fact` 严格分离）、`embedding`（仅对干净 `fact` 编码向量）、`stability_ms`、`last_active_ms`、`reinforce_count`、`seeded`、`archive_id`、`source_signal_ids`。
+  - `KeywordMemoryStore`（`default_threshold=0.25`, `default_min_margin=0.06`）与 `EmbeddingMemoryStore`（`default_threshold=0.56`, `default_min_margin=0.08`）。
+  - 落盘 `data/envs/<name>/memory/entries.jsonl`，启动时平滑兼容加载旧版仅有 `entry_id / text / embedding / meta` 的 v1 记录。
+- **实体知识图谱**（[memory_graph.py](../../src/m_agent/subsystems/memory_graph.py)）：
+  - 仅允许 `person / self / channel / concept` 四类实体节点（拒绝 `"event"` 等非法类型），写入属性/关系强制要求非空 `evidence_ids`。
+  - **来源可信度防污染**：`system_verified (0.95)`、`owner_direct (0.90)`、`self_committed (0.80)`、`corroborated (0.75)`、`contact_direct (0.65)`、`group_unverified (<=0.25)`；普通群友单次口嗨无法覆写高置信属性或绑定受保护别名（如 `"主人"`），低置信未印证项（`<0.45`）按 `6h` 时间常数衰减清理。
+  - 属性变更走 `superseded_by` 演化留痕，原子持久化至 `data/envs/<name>/memory/knowledge_graph.json`。
+  - 纯内存微秒级 `match_entities()`、`query_1hop()` 与 `spread_2hop()`（零网络 I/O）。
+- **事件边界建构式巩固器**（[memory_consolidator.py](../../src/m_agent/subsystems/memory_consolidator.py)）与 **档案库**（[archive.py](../../src/m_agent/subsystems/archive.py)）：
+  - 原始原料缓冲收录 `SENSORY_ONSET`、`THOUGHT`、`VOLITION`（**含 `<volition tool="...">` 原文**，两阶段越线按 `signal_id` 去重）、受阻/打断 `EFFERENCE_COPY` 与已闭合 `EPISODIC_INTENTION`；**排除 `MEMORY_ECHO` 与 `POLICY_SIGNAL`**，斩断回声自激繁殖。
+  - 三种自然切幕边界：静默收束（默认 `episode_settle_ms=30 s`，兼容 `episode_gap_ms`）、外部活跃通道切换或 `Intention` 闭合、容量/时长上限（`24` 条或 `120 s`）。
+  - `RuleConsolidator`（离线零 I/O）与 `LLMConsolidator`（线上异步建构，异常降级规则版）共同执行**信息增益门控**（零业务字符串黑名单）：纯占位刷屏/重复沉默直接产出空集合法遗忘；主体沉默但外界出现高显著新事实时仍提炼客观事件；将 `<volition tool="...">` 与对应工具返回合并转述为客观事实并同步归档至净化后的 `sim-day-NNN.md`。
 
-默认运行参数：`refractory_ms = 30 min`、`recent_exclusion_ms = 60 s`、`min_latency_ms = 800 ms`、`episode_gap_ms = 15 s`、`episode_max_ms = 45 s`、`min_encode_urgency = 0.75`；相似度阈值 `threshold` 取底层 store 的 `default_threshold`（`KeywordMemoryStore = 0.25`，`EmbeddingMemoryStore = 0.55`）。
+## 3. 产出的信号与三态运转检索
 
-## 3. 输入通道
+| `kind` | 姿态 | `p0` | `u0` | `τP` | `κ` | 典型文本格式 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `memory_echo` | 姿态 1：实体首次出场消歧（微秒级） | `0.70` | `0.78` | `20 s` | `0.0` | `（实体认知）「思妹饭Month3Day3」即「主人」（当前项目=调试 M-Agent）` |
+| `memory_echo` | 姿态 2：图谱引导情景模式补全 | `0.70` | `0.30 + 0.55×norm`（台上已高度重合时 `×0.22`） | `20 s` | `0.0` | `（记忆回声 · 约45分钟前 · QQ私聊）{fact}` |
+| `memory_echo` | 姿态 3：主动深回想 / 静夜 Drive 扩散 | `0.70` | `0.68` | `20 s` | `0.0` | `（记忆回声 · 约N天前）{fact}`（含 `deep_recall=True`） |
 
-- **外部 API**：`add_memory(text, meta=None)` 注入种子记忆，自动标记 `seeded=True`（不受 `recent_exclusion_ms` 过滤且不受衰减淘汰影响，可立即被联想检索到）；在实验台通过 `add_memory` 注入时同时写入 `ArchiveStore` 备忘。
-- **广播反应（`on_broadcast`）**：
-  - **两档分工（自动弱检索 vs 内生深回想）**：广播总线侧运行异步联想弱检索；当意识流发出未闭合求索念头（`focus.kind == THOUGHT and focus.is_unclosed`）且活跃池未命中合格记忆时，自动下潜检索档案库 `ArchiveStore`（[archive.py](../../src/m_agent/subsystems/archive.py)），命中结果以原生 `MEMORY_ECHO` 投回舞台并同步强化回活跃记忆池。已废弃早期的 `tool="recall"` / `tool="memo"` 记忆伪工具调用。
-  - **情景缓冲与内生参与度门控编码**：`SENSORY_ONSET` / `THOUGHT` / `VOLITION` / `MEMORY_ECHO`（仅跳过外发工具调用指令本身，工具经 `SensorySubsystem` 返回的感知结果与其他外部刺激平权参与舞台、联想与记忆巩固）先进入内存短时情景缓冲；通过 `ctx.schedule_at` 单次消抖定时器在**静默满 `episode_gap_ms`（15 s）**或**连续累积满 `episode_max_ms`（45 s）**时封口。仅当该幕包含主体内生参与证据时才异步巩固入库（高 `u0` 的普通 `dialog` 若选择合法沉默则不污染档案库）：
-    1. 出现 `VOLITION`（开口或行动）；
-    2. 出现未闭合张力（`is_unclosed == True`）；
-    3. 激起了 `MEMORY_ECHO` 记忆共振。
-  - **跨会话去重、近邻合并与遗忘淘汰**：
-    - `MemorySubsystem` 启动时从 `store.known_texts()` 预载已落盘文本集合；
-    - 写入时对近重复条目（`KeywordMemoryStore` 归一化精确匹配或 Jaccard `>= 0.85`；`EmbeddingMemoryStore` 余弦 `>= 0.88`）执行合并强化（刷新 `last_active_ms` 并把 `stability_ms` 乘 `1.35`，上限 30 天）而不新增重复行；
-    - 非种子条目按艾宾浩斯保持率 `R(t) = exp(-(now - last_active_ms) / stability_ms)` 衰减（默认初始 `stability_ms = 24 h`，每次召回或合并强化）；检索时惰性将 `R(t) < 0.05` 的陈旧条目移出广播活跃池，但其在 `ArchiveStore` 中的完整记录仍可通过未闭合求索念头 `<thought open="1">` 触发内生深回想查回。
-  - **异步检索（`Focus + Stage` 组合语境 + 深回想）**：当焦点为 `SENSORY_ONSET` / `THOUGHT` / `VOLITION` / `MEMORY_ECHO` / `EPISODIC_INTENTION` / `LONG_TERM_DRIVE`（仅跳过带 `tool` 标记的外发工具调用指令）时，通过 `ctx.spawn` 启动检索（同时以 `focus` 主权重和最多 2 条台上非自身余音拼接的语境查询 `0.88×` 系数检索活跃池；若焦点是未闭合求索念头且活跃池未命中，则自动回退检索 `ArchiveStore` 并将命中结果以原生 `MEMORY_ECHO` 投回舞台），取 `k=5` 候选后按以下条件过滤并取 top-1：
-    1. `score >= threshold`；
-    2. `source_signal_id != focus_id` 且 `focus_id` 不在 `source_signal_ids` 中；
-    3. 非种子条目需满足 `now - created_ms >= recent_exclusion_ms`；
-    4. `now - last_recalled_ms[entry_id] >= refractory_ms`（条目级不应期）。
-  - 检索耗时不足 `min_latency_ms` 时通过 `await ctx.sleep(...)` 补足最小联想延迟；睡醒后再校验一次不应期，强化该条目 `touch(entry_id, emit_now)` 并记录 `_last_recalled_ms[entry_id]` 后发出 `MEMORY_ECHO`。
+- **工具调用边界**：`<volition tool="...">` 进入原料缓冲供客观巩固转述，现阶段工程妥协暂不对该指令本身触发检索。
+- **姿态 1（路线 B 消歧）**：微秒级只读查询 `EntityKnowledgeGraph`，命中高置信实体且距上次消歧超过 `entity_mention_cooldown_ms`（默认 `10 min`）且不在当前 `Stage` 时，以 `u0=0.78` 发射 `entity_cognition`，抢在意识流 `250 ms` 起笔潜伏期内自然合流。
+- **姿态 2（峰值区分度 Margin）**：激活实体轻量加权（`+0.08`）；活跃池条目数 `>= 4` 时强制要求 `score >= threshold` **且** `margin = top1_score - background_median >= min_margin`，低信息熵平顶查询无需黑名单自然落选；输出严格使用第三人称过去时态并附相对时间与通道。
+- **姿态 3（2-hop + Archive 深回想）**：焦点为未决 `<thought open="1">` 或 `LONG_TERM_DRIVE` 时放宽 Margin 约束，先做图谱 2-hop 扩散，再联动检索活跃情景库与 `ArchiveStore` FTS5，陈年旧事命中后复活写回活跃池。
 
-## 4. 运转流程
+## 4. 审慎提取强化与睡眠导出
 
-![记忆子系统自治编码与异步联想检索流程](../assets/subsystems/02-memory-flow.png)
+- **60 s 采纳验证**：情景 `MEMORY_ECHO` 发射时不立即调用 `touch()`，而是进入 `reinforcement_window_ms = 60 s` 待验证队列；仅当随后意识流 `THOUGHT` / 已释放 `VOLITION` 与其语义相关（`keyword_relevance >= 0.22` 或 `reply_to` 命中）时，才强化 `stability_ms *= 1.35`、`reinforce_count += 1` 并提升关联图谱边置信度。
+- **睡眠巩固导出接口**：`MemorySubsystem.export_sleep_candidates(now_ms, min_reinforce_count=2, min_graph_confidence=0.75)` 输出高价值情景事件与高置信图谱属性/关系，与 `PolicySubsystem.export_experiences()` 对齐同一离线睡眠数据面。
 
-## 5. 一个典型时间线
+## 5. 代码索引
 
-> **说明**：示例仅用于说明机制，不是系统必须达成的目标（INV-4，反补 Bug 式拟合）。
-
-假设命中记忆 `score = 0.60`，在 `t = 0 ms` 发出查询：
-- `KeywordMemoryStore`（`thr = 0.25`）：`u0 = 0.30 + 0.55 × (0.35 / 0.75) = 0.5567`；
-- `EmbeddingMemoryStore`（`thr = 0.55`）：`u0 = 0.30 + 0.55 × (0.05 / 0.45) = 0.3611`；
-- 在 `t = 800 ms`（`min_latency_ms` 满足时）投出 `MEMORY_ECHO`；
-- 该回声包络的 `p0 = 0.70, τP = 20000 ms`，一直驻留舞台直至 **`71,107 ms`**（`P = 0.02`）自然蒸发；
-- 同一条 `entry_id` 在随后 **30 分钟**内进入不应期，不会再次高分弹出。
-
-## 6. 与其他子系统的交互
-
-- **接收**：所有除 `EFFERENCE_COPY` / `CUSTOM` 外的焦点广播都能触发它的联想；
-- **引发**：吐出的 `MEMORY_ECHO` 若越过 `Θ(t)` 夺冠广播，`ConsciousnessSubsystem` 会产生“想起来了……”默念，同时 `MemorySubsystem` 自身又会以该记忆的 `raw_text` 继续做下一跳联想，直至相关记忆全部进入不应期而自然平息。
-
-## 7. 可观测性
-
-- **Trace 事件**：`SIGNAL_EMITTED`（`memory_echo`）、`IGNITION_BROADCAST`、`ENVELOPE_UPDATED`、`SIGNAL_REMOVED`；在实验台手动写入记忆种子会额外记一条 `NOTE`。
-- **实验台表现**：舞台右上绿色节点 `记忆`（`#34D399` / `#059669`）；时间轴「产出」泳道显示绿色实心圆点；心智长卷记为绿色竖线条目 `记忆回声`。
-
-## 8. v1 已知局限与待实验问题
-
-- **关键词记忆只是降级方案**：`KeywordMemoryStore` 使用去前缀后的字符二元组 Jaccard 相似度，缺乏语义泛化；真实语义联想需配置 `.env` 的 Embedding 启用 `EmbeddingMemoryStore`。
-- **Embedding 存储目前为纯内存 + JSONL 原子重写**：[memory.py](../../src/m_agent/subsystems/memory.py) 逐条做线性余弦扫描，适合小规模实验，未引入向量索引。
-- **巩固摘要仍为纯规则拼接**：v1.5 已接入物理门控情景缓冲、近邻合并、保持率衰减淘汰与工具侧 SQLite FTS5 / Markdown 档案库（`ArchiveStore`），尚未接入 LLM 生成式摘要巩固或语义邻域连坐冷却。
-- **单次只吐 top-1**：每次广播最多返回 1 条最高分记忆。
-- **`EmbeddingMemoryStore` 无法在 `VirtualClock` 下运行**：它调用真实 HTTP 协程，仅用于 `RealTimeAsyncClock` 实验台。
-
-## 9. 代码索引
-
-- 源码：[memory.py](../../src/m_agent/subsystems/memory.py) · 档案库：[archive.py](../../src/m_agent/subsystems/archive.py) · 向量客户端：[embedding.py](../../src/m_agent/adapters/embedding.py)
-- 测试：[test_invariants.py](../../tests/test_invariants.py)（不变量 4）· [test_memory_and_tools.py](../../tests/test_memory_and_tools.py) · [test_adapters.py](../../tests/test_adapters.py)
-
+- 源码：[memory.py](../../src/m_agent/subsystems/memory.py) · [memory_episodic.py](../../src/m_agent/subsystems/memory_episodic.py) · [memory_graph.py](../../src/m_agent/subsystems/memory_graph.py) · [memory_consolidator.py](../../src/m_agent/subsystems/memory_consolidator.py) · [archive.py](../../src/m_agent/subsystems/archive.py)
+- 测试：[test_memory_v2.py](../../tests/test_memory_v2.py) · [test_memory_and_tools.py](../../tests/test_memory_and_tools.py) · [test_gmail_and_stage.py](../../tests/test_gmail_and_stage.py) · [test_invariants.py](../../tests/test_invariants.py)

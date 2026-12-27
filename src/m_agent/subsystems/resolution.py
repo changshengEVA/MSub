@@ -1,6 +1,8 @@
 """Two-stage local autonomous relevance scoring and closure judgment for subsystems."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 import math
 import re
 from typing import Any, Protocol
@@ -225,3 +227,174 @@ class LLMClosureJudge:
             return first == "YES"
         except Exception:
             return await self._fallback.is_resolved(concern_text, evidence_text, evidence_kind)
+
+
+@dataclass(frozen=True)
+class ExtractedIntention:
+    """Candidate episodic intention extracted autonomously from a broadcast."""
+
+    goal: str
+    cue: str | None = None
+
+
+_CUE_INTENTION_RE = re.compile(
+    r"(?:等一下|待会|一会儿|回头|看到|遇到|碰到)(?P<cue>[^，,。！？?!]{1,16}?)(?:时|的时候|后)?[,，]?\s*(?:记得|请)?(?:提醒我|告诉我|发给|转告|问一下)(?P<obj>[^。！？?!]{1,36})"
+)
+_TASK_REQUEST_RE = re.compile(
+    r"(?:麻烦(?:你)?|请(?:你)?|能不能帮我|可以帮我|帮我)\s*(?P<verb>找找|找一下|查找|查一下|查查|搜一下|搜索|检索|对比一下|对比|整理一下|整理|总结一下|总结|分析一下|分析|写一下|写个|查|找)(?P<obj>[^。！？?!；;]{2,40})"
+)
+_COMMIT_INTENTION_RE = re.compile(
+    r"(?:稍后|待会|回头|等下|一会|先去)(?:帮(?:你|他|对方))?(?P<verb>查找|查一下|找找|搜索|检索|对比|整理|跟进|提醒|确认)(?P<obj>[^。！？?!；;]{2,36})"
+)
+_INTENTION_HINT_RE = re.compile(
+    r"(?:帮我|麻烦|请|能不能|可以帮|提醒我|告诉我|转告|发给|待会|等一下|一会儿|稍后|回头|等下|一会|先去|看到|遇到|碰到|查找|找找|找一下|查一下|查查|搜索|搜一下|检索|对比|整理|总结|分析|写一下|写个|跟进|确认)"
+)
+
+
+def has_intention_hint(text: str) -> bool:
+    """Fast lexical pre-filter indicating whether text may introduce a new intention."""
+    return bool(_INTENTION_HINT_RE.search(str(text or "")))
+_GENERIC_OBJ_WORDS = frozenset({"看看", "看看吧", "一下", "忙", "看", "事", "事情", "这个", "那个", "它"})
+_TRAILING_PARTICLES_RE = re.compile(r"[\s，,。！？?!；;吧呢啊吗呀啦哈]+$")
+
+
+def _clean_goal_fragment(raw: str) -> str:
+    return _TRAILING_PARTICLES_RE.sub("", str(raw or "").strip())
+
+
+class IntentionExtractor(Protocol):
+    """Pluggable autonomous extractor identifying new unclosed episodic intentions."""
+
+    async def extract(
+        self,
+        text: str,
+        kind: SignalKind,
+        payload: Mapping[str, Any],
+    ) -> ExtractedIntention | None: ...
+
+
+class RuleIntentionExtractor:
+    """Deterministic zero-I/O intention extractor (safe under VirtualClock)."""
+
+    async def extract(
+        self,
+        text: str,
+        kind: SignalKind,
+        payload: Mapping[str, Any],
+    ) -> ExtractedIntention | None:
+        clean = str(text or "").strip()
+        if len(clean) < 4:
+            return None
+        if payload.get("withdrawn") or payload.get("tool"):
+            return None
+
+        if kind == SignalKind.SENSORY_ONSET:
+            stim_ch = str(payload.get("channel") or "").strip().lower()
+            if stim_ch != "dialog":
+                return None
+            # Ignore unaddressed public group messages from non-owners.
+            scope = str(payload.get("channel_scope") or "").strip().lower()
+            role = str(payload.get("sender_role") or "").strip().lower()
+            if scope == "group" and role != "owner" and not bool(payload.get("mentioned_self")):
+                return None
+
+            m_cue = _CUE_INTENTION_RE.search(clean)
+            if m_cue:
+                cue = _clean_goal_fragment(m_cue.group("cue"))
+                obj = _clean_goal_fragment(m_cue.group("obj"))
+                if cue and len(obj) >= 2:
+                    return ExtractedIntention(goal=f"提醒：{obj}", cue=cue)
+
+            m_task = _TASK_REQUEST_RE.search(clean)
+            if m_task:
+                verb = _clean_goal_fragment(m_task.group("verb"))
+                obj = _clean_goal_fragment(m_task.group("obj"))
+                if len(obj) >= 2 and obj not in _GENERIC_OBJ_WORDS:
+                    return ExtractedIntention(goal=f"{verb}{obj}")
+            return None
+
+        if kind in (SignalKind.THOUGHT, SignalKind.VOLITION):
+            m_com = _COMMIT_INTENTION_RE.search(clean)
+            if m_com:
+                verb = _clean_goal_fragment(m_com.group("verb"))
+                obj = _clean_goal_fragment(m_com.group("obj"))
+                if len(obj) >= 2 and obj not in _GENERIC_OBJ_WORDS:
+                    return ExtractedIntention(goal=f"{verb}{obj}")
+            return None
+
+        return None
+
+
+class LLMIntentionExtractor:
+    """Lightweight async LLM intention extractor with pre-filter and rule fallback."""
+
+    def __init__(
+        self,
+        endpoint: Endpoint,
+        *,
+        fallback: IntentionExtractor | None = None,
+    ) -> None:
+        self._endpoint = endpoint
+        self._fallback = fallback if fallback is not None else RuleIntentionExtractor()
+
+    async def extract(
+        self,
+        text: str,
+        kind: SignalKind,
+        payload: Mapping[str, Any],
+    ) -> ExtractedIntention | None:
+        clean = str(text or "").strip()
+        if len(clean) < 4 or payload.get("withdrawn") or payload.get("tool"):
+            return None
+        if kind == SignalKind.SENSORY_ONSET and str(payload.get("channel") or "").strip().lower() != "dialog":
+            return None
+        if not _INTENTION_HINT_RE.search(clean):
+            return None
+
+        scope = str(payload.get("channel_scope") or "").strip().lower()
+        role = str(payload.get("sender_role") or "").strip().lower()
+        if kind == SignalKind.SENSORY_ONSET and scope == "group" and role != "owner" and not bool(payload.get("mentioned_self")):
+            return None
+
+        system_msg = (
+            "判断下面的广播文本是否产生了一条明确的【新的未完成在途事项】（如请求帮忙查找/对比/整理/稍后提醒，或主体承诺稍后去查/跟进）。"
+            "日常闲聊、问候、已完成陈述、情绪感叹、无具体对象的模糊话语必须输出 NONE。"
+            "若有明确事项，严格输出两行：\nGOAL: 简短动宾目标（<=24字）\nCUE: 可选触发词（无则留空）"
+        )
+        user_msg = f"【来源类型】：{kind.value}\n【内容】：{clean}"
+        body: dict[str, Any] = {
+            "model": self._endpoint.model,
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 64,
+        }
+        if (urlsplit(self._endpoint.base_url).hostname or "").lower() == "api.deepseek.com":
+            body["thinking"] = {"type": "disabled"}
+
+        try:
+            resp = await post_json(self._endpoint, "chat/completions", body)
+            choices = resp.get("choices")
+            if not isinstance(choices, list) or not choices:
+                return await self._fallback.extract(text, kind, payload)
+            msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+            content = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+            if not content:
+                return await self._fallback.extract(text, kind, payload)
+            if content.upper().startswith("NONE"):
+                return None
+            goal = ""
+            cue = ""
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if line.upper().startswith("GOAL:"):
+                    goal = line.split(":", 1)[1].strip()
+                elif line.upper().startswith("CUE:"):
+                    cue = line.split(":", 1)[1].strip()
+            if not goal:
+                return None
+            return ExtractedIntention(goal=goal[:48], cue=cue[:24] or None)
+        except Exception:
+            return await self._fallback.extract(text, kind, payload)

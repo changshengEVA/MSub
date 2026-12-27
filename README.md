@@ -21,7 +21,7 @@ M-Agent 是一个探索**去中心化主体认知运行时**的开源项目：�
 
 ### 子系统机制文档
 
-- [子系统机制文档索引（v1 源码实测说明）](docs/subsystems/README.md)：无意识容器与六个平权子系统各自的信号参数、运转流程、实算时间线与已知局限
+- [子系统机制文档索引（v1 源码实测说明）](docs/subsystems/README.md)：无意识容器、八个平权子系统（含独立文字 / 视觉 / 听觉感官）与 `ShellGateway` 外壳网关的信号参数、运转流程、实算时间线与已知局限
 
 ### 研究演进记录
 
@@ -45,6 +45,13 @@ python scripts/lab.py lab --backend llm
 
 # 强制离线关键词记忆
 python scripts/lab.py lab --backend template --memory keyword
+
+# 启动常驻大脑守护进程 + 本地双向 WebSocket Shell Gateway（ws://127.0.0.1:8765/ws/shell）
+python scripts/lab.py serve -n main --backend llm --port 8765
+
+# 接入常驻 QQ 外设壳（OneBot v11 / NapCatQQ；先在 data/envs/<档名>/.env 填入 M_AGENT_QQ_*）
+python scripts/lab.py serve -n main --backend llm --qq   # 单命令同进程启动
+python scripts/qq.py -n main                              # 或在独立终端热插拔连接
 ```
 
 启动后在浏览器打开 `http://127.0.0.1:8765`。实验台支持：

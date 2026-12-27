@@ -7,10 +7,11 @@ from collections.abc import Sequence
 from pathlib import Path
 import sys
 
-from m_agent.adapters import LabConfig
-from m_agent.chat import run_desktop_chat
+from m_agent.adapters import LabConfig, QQShellConfig
+from m_agent.chat import DEFAULT_CHAT_CHANNEL, run_desktop_chat
 from m_agent.lab import LabServer, LabSession
-from m_agent.profiles import ProfileManager
+from m_agent.profiles import ProfileInUseError, ProfileManager, discover_running_brain
+from m_agent.shells import CliShell, OneBotQQShell
 
 
 def _pick_env_arg(args: argparse.Namespace) -> str:
@@ -100,6 +101,11 @@ def _handle_env_command(args: argparse.Namespace) -> int:
                 print(f"人格设定：已配置 ({p_path})")
             else:
                 print("人格设定：未配置（默认中性）")
+            env_file = pm.dotenv_path(name)
+            if info.has_dotenv:
+                print(f"档位配置：已配置覆盖 ({env_file})")
+            else:
+                print(f"档位配置：继承根目录 .env ({env_file})")
             return 0
 
         if action == "persona":
@@ -143,24 +149,27 @@ def _handle_env_command(args: argparse.Namespace) -> int:
 
         print(f"未知 env 子命令：{action}", file=sys.stderr)
         return 2
-    except (ValueError, FileExistsError, FileNotFoundError) as exc:
+    except (ValueError, FileExistsError, FileNotFoundError, ProfileInUseError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
 
 
 async def _run_lab(args: argparse.Namespace) -> int:
-    cfg = LabConfig.load(args.env)
+    pm: ProfileManager | None = None
     if args.data_dir:
+        cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
         session = await LabSession.create(
             cfg,
             backend=args.backend,
             memory=args.memory,
             data_dir=args.data_dir,
+            env_path=args.env,
         )
         profile_line = f"  数据目录：  {args.data_dir}\n"
     else:
         pm = ProfileManager(args.data_root)
         info = pm.resolve_for_lab(args.env_name)
+        cfg = LabConfig.load(args.env, profile_dir=info.path)
         session = await LabSession.create(
             cfg,
             backend=args.backend,
@@ -168,13 +177,16 @@ async def _run_lab(args: argparse.Namespace) -> int:
             data_dir=info.path,
             profile_name=info.name,
             shared_gmail_dir=pm.shared_gmail_dir,
+            env_path=args.env,
         )
         profile_line = f"  存档环境：  {info.name} ({info.path})\n"
-    server = LabServer(session, host=args.host, port=args.port)
+    server = LabServer(session, host=args.host, port=args.port, profile_manager=pm)
     await server.start()
     url = f"http://{args.host}:{server.bound_port}"
+    ws_url = f"ws://{args.host}:{server.bound_port}/ws/shell"
     print(f"M-Agent v1 实验台已启动：{url}", flush=True)
     print(
+        f"  外壳网关：  {ws_url}\n"
         f"{profile_line}"
         f"  意识流后端：{session.state_snapshot()['backend_label']}\n"
         f"  记忆后端：  {session.state_snapshot()['memory_label']}",
@@ -186,6 +198,159 @@ async def _run_lab(args: argparse.Namespace) -> int:
         pass
     finally:
         await server.close()
+    return 0
+
+
+async def _run_serve(args: argparse.Namespace) -> int:
+    pm: ProfileManager | None = None
+    if args.data_dir:
+        cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
+        backend_choice = args.backend
+        if backend_choice == "auto":
+            backend_choice = "llm" if cfg.llm is not None else "template"
+        session = await LabSession.create(
+            cfg,
+            backend=backend_choice,
+            memory=args.memory,
+            data_dir=args.data_dir,
+            env_random=args.random_env,
+            seed_default_drive=False,
+            env_path=args.env,
+            auto_backend=(args.backend == "auto"),
+        )
+        profile_line = f"  数据目录：  {args.data_dir}\n"
+    else:
+        pm = ProfileManager(args.data_root)
+        info = pm.resolve_for_chat(args.env_name)
+        cfg = LabConfig.load(args.env, profile_dir=info.path)
+        backend_choice = args.backend
+        if backend_choice == "auto":
+            backend_choice = "llm" if cfg.llm is not None else "template"
+        session = await LabSession.create(
+            cfg,
+            backend=backend_choice,
+            memory=args.memory,
+            data_dir=info.path,
+            env_random=args.random_env,
+            seed_default_drive=False,
+            profile_name=info.name,
+            shared_gmail_dir=pm.shared_gmail_dir,
+            fallback_persona_root=pm.root_dir,
+            env_path=args.env,
+            auto_backend=(args.backend == "auto"),
+        )
+        profile_line = f"  存档环境：  {info.name} ({info.path})\n"
+    server = LabServer(session, host=args.host, port=args.port, profile_manager=pm)
+    await server.start()
+    url = f"http://{args.host}:{server.bound_port}"
+    ws_url = f"ws://{args.host}:{server.bound_port}/ws/shell"
+    print(f"M-Agent v1 常驻大脑守护进程已启动", flush=True)
+    print(
+        f"  Shell Gateway: {ws_url}\n"
+        f"  观测实验台：   {url}\n"
+        f"{profile_line}"
+        f"  意识流后端：   {session.state_snapshot()['backend_label']}\n"
+        f"  记忆后端：     {session.state_snapshot()['memory_label']}",
+        flush=True,
+    )
+    qq_task: asyncio.Task[None] | None = None
+    qq_shell: OneBotQQShell | None = None
+    if getattr(args, "qq", False):
+        qcfg = cfg.qq
+        qq_cfg = QQShellConfig(
+            ws_url=qcfg.ws_url,
+            token=qcfg.token,
+            primary_user=qcfg.primary_user,
+            allowed_users=qcfg.allowed_users,
+            allowed_groups=qcfg.allowed_groups,
+            gateway_url=ws_url,
+            channel=qcfg.channel,
+        )
+        qq_shell = OneBotQQShell(qq_cfg)
+        print(
+            f"  QQ 外设壳：    {qq_cfg.ws_url}（主通道 {qq_cfg.channel}"
+            f"{'，主人 ' + qq_cfg.primary_user if qq_cfg.primary_user else ''}）",
+            flush=True,
+        )
+        qq_task = asyncio.create_task(qq_shell.run_forever())
+    try:
+        await server.serve_forever()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        if qq_shell is not None:
+            qq_shell.stop()
+        if qq_task is not None:
+            qq_task.cancel()
+            await asyncio.gather(qq_task, return_exceptions=True)
+        await server.close()
+    return 0
+
+
+async def _run_shell_qq(args: argparse.Namespace) -> int:
+    if args.data_dir:
+        target_dir = Path(args.data_dir)
+        cfg = LabConfig.load(args.env, profile_dir=target_dir)
+        profile_label = str(target_dir)
+    else:
+        pm = ProfileManager(args.data_root)
+        info = pm.resolve_for_chat(args.env_name)
+        target_dir = info.path
+        cfg = LabConfig.load(args.env, profile_dir=target_dir)
+        profile_label = f"{info.name} ({target_dir})"
+
+    base = cfg.qq
+    ws_url = str(args.ws_url or base.ws_url).strip()
+    token = str(args.token if args.token is not None else base.token).strip()
+    primary = str(args.primary_user if args.primary_user is not None else base.primary_user).strip()
+    if args.gateway:
+        gw_url = str(args.gateway).strip()
+    else:
+        found = discover_running_brain(target_dir)
+        gw_url = str(found["gateway_url"]) if found is not None else str(base.gateway_url).strip()
+    channel = str(args.channel or base.channel).strip().lower() or "im_qq"
+    users = list(base.allowed_users)
+    if primary and primary not in users:
+        users.insert(0, primary)
+
+    qq_cfg = QQShellConfig(
+        ws_url=ws_url,
+        token=token,
+        primary_user=primary,
+        allowed_users=tuple(users),
+        allowed_groups=base.allowed_groups,
+        gateway_url=gw_url,
+        channel=channel,
+    )
+    shell = OneBotQQShell(qq_cfg, allow_any_private=bool(args.allow_any_private))
+    print(
+        f"M-Agent QQ 外设壳已启动\n"
+        f"  存档配置：  {profile_label}\n"
+        f"  OneBot WS：{qq_cfg.ws_url}\n"
+        f"  大脑网关：  {qq_cfg.gateway_url}\n"
+        f"  主通道：    {qq_cfg.channel}（主人={qq_cfg.primary_user or '未设'}，"
+        f"群白名单={len(qq_cfg.allowed_groups)}）",
+        flush=True,
+    )
+    try:
+        await shell.run_forever()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await shell.close()
+    return 0
+
+
+async def _run_shell_cli(args: argparse.Namespace) -> int:
+    shell = CliShell(
+        args.gateway,
+        channel=args.channel,
+        description=args.desc,
+    )
+    try:
+        await shell.run_forever()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
     return 0
 
 
@@ -203,7 +368,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_lab.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
     p_lab.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
 
-    p_chat = sub.add_parser("chat", help="启动独立桌面聊天窗口")
+    p_serve = sub.add_parser("serve", aliases=["gateway"], help="启动常驻大脑守护进程与 Shell Gateway (WebSocket)")
+    p_serve.add_argument("--host", default="127.0.0.1", help="绑定地址（默认 127.0.0.1）")
+    p_serve.add_argument("--port", type=int, default=8765, help="端口（默认 8765）")
+    p_serve.add_argument("--backend", choices=["auto", "llm", "template"], default="auto", help="意识流后端（默认 auto）")
+    p_serve.add_argument("--memory", choices=["embedding", "keyword"], default=None, help="记忆后端（默认自动选择）")
+    p_serve.add_argument("--env", default=".env", help=".env 配置文件路径")
+    p_serve.add_argument("-n", "--env-name", default=None, help="指定运行的存档环境名（默认当前 activate 档，初始 main）")
+    p_serve.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
+    p_serve.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
+    p_serve.add_argument("--random-env", action="store_true", help="启用随机环境事件（常驻模式默认关闭）")
+    p_serve.add_argument("--qq", action="store_true", help="同时在同进程内启动 QQ 外设壳并接入本地 Shell Gateway")
+    p_serve.add_argument("--chat", action="store_true", help="同时打开本地桌面聊天窗外设壳 (chat_desktop)")
+    p_serve.add_argument("--chat-channel", default=DEFAULT_CHAT_CHANNEL, help="桌面聊天窗注册通道名（默认 chat_desktop）")
+
+    p_shell = sub.add_parser("shell", help="启动去脑留体的外设壳进程（接入常驻 Shell Gateway）")
+    shell_sub = p_shell.add_subparsers(dest="shell_kind")
+
+    p_shell_qq = shell_sub.add_parser("qq", help="启动 QQ 外设壳（OneBot v11 / NapCatQQ 正向 WebSocket）")
+    p_shell_qq.add_argument("--env", default=".env", help="全局 .env 配置文件路径")
+    p_shell_qq.add_argument("-n", "--env-name", default=None, help="读取哪一档的 .env 覆盖（默认当前 activate 档）")
+    p_shell_qq.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
+    p_shell_qq.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
+    p_shell_qq.add_argument("--ws-url", default=None, help="覆盖 M_AGENT_QQ_WS_URL")
+    p_shell_qq.add_argument("--token", default=None, help="覆盖 M_AGENT_QQ_TOKEN")
+    p_shell_qq.add_argument("--primary-user", default=None, help="覆盖 M_AGENT_QQ_PRIMARY_USER")
+    p_shell_qq.add_argument("--gateway", default=None, help="覆盖大脑 Shell Gateway URL")
+    p_shell_qq.add_argument("--channel", default=None, help="主通道名（默认 im_qq）")
+    p_shell_qq.add_argument("--allow-any-private", action="store_true", help="临时允许任意私聊（仅调试用，默认关闭）")
+
+    p_shell_cli = shell_sub.add_parser("cli", help="启动本地终端交互调试壳")
+    p_shell_cli.add_argument("--gateway", default="ws://127.0.0.1:8765/ws/shell", help="大脑 Shell Gateway URL")
+    p_shell_cli.add_argument("--channel", default="cli_local", help="注册的通道名（默认 cli_local）")
+    p_shell_cli.add_argument("--desc", default="本地终端调试壳", help="通道描述")
+
+    p_shell_chat = shell_sub.add_parser("chat", help="以纯外设壳模式启动桌面聊天窗并接入已运行的大脑")
+    p_shell_chat.add_argument("--env", default=".env", help="全局 .env 配置文件路径")
+    p_shell_chat.add_argument("-n", "--env-name", default=None, help="目标存档环境名（默认当前 activate 档）")
+    p_shell_chat.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
+    p_shell_chat.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
+    p_shell_chat.add_argument("--gateway", default=None, help="覆盖大脑 Shell Gateway URL")
+    p_shell_chat.add_argument("--channel", default=DEFAULT_CHAT_CHANNEL, help="注册的通道名（默认 chat_desktop）")
+
+    p_chat = sub.add_parser("chat", help="启动独立桌面聊天窗口（默认作为 chat_desktop 壳自动附着已有大脑）")
     p_chat.add_argument("--backend", choices=["auto", "llm", "template"], default="auto", help="意识流后端（默认 auto）")
     p_chat.add_argument("--memory", choices=["embedding", "keyword"], default=None, help="记忆后端（默认自动选择）")
     p_chat.add_argument("--env", default=".env", help=".env 配置文件路径")
@@ -214,6 +421,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_chat.add_argument("--lab-port", type=int, default=8765, help="后台实验台端口（默认 8765）")
     p_chat.add_argument("--no-lab", action="store_true", help="不启动后台 Web 实验台")
     p_chat.add_argument("--random-env", action="store_true", help="启用随机环境事件（聊天模式默认关闭）")
+    p_chat.add_argument("--qq", action="store_true", help="若网关上尚未挂载 QQ 壳，则顺带启动 QQ 外设壳")
+    p_chat.add_argument("--attach", action="store_true", help="仅附着已运行的常驻大脑（找不到则报错退出）")
+    p_chat.add_argument("--gateway", default=None, help="显式指定要附着的大脑 Shell Gateway URL")
+    p_chat.add_argument("--channel", default=DEFAULT_CHAT_CHANNEL, help="注册的通道名（默认 chat_desktop）")
 
     p_env = sub.add_parser("env", help="管理隔离的存档环境（类似 conda 环境）")
     env_sub = p_env.add_subparsers(dest="env_action")
@@ -274,15 +485,100 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "lab":
         try:
             return asyncio.run(_run_lab(args))
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ProfileInUseError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 0
+    if args.command in ("serve", "gateway"):
+        try:
+            if getattr(args, "chat", False):
+                if args.data_dir:
+                    cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
+                    return run_desktop_chat(
+                        cfg,
+                        backend=args.backend,
+                        memory=args.memory,
+                        data_dir=args.data_dir,
+                        host=args.host,
+                        enable_lab=True,
+                        lab_port=args.port,
+                        random_env=args.random_env,
+                        seed_default_drive=False,
+                        env_path=args.env,
+                        channel=args.chat_channel,
+                        attach_mode="host_only",
+                        enable_qq=bool(args.qq),
+                    )
+                pm = ProfileManager(args.data_root)
+                info = pm.resolve_for_chat(args.env_name)
+                cfg = LabConfig.load(args.env, profile_dir=info.path)
+                return run_desktop_chat(
+                    cfg,
+                    backend=args.backend,
+                    memory=args.memory,
+                    data_dir=info.path,
+                    host=args.host,
+                    enable_lab=True,
+                    lab_port=args.port,
+                    random_env=args.random_env,
+                    profile_manager=pm,
+                    profile_name=info.name,
+                    shared_gmail_dir=pm.shared_gmail_dir,
+                    seed_default_drive=False,
+                    env_path=args.env,
+                    channel=args.chat_channel,
+                    attach_mode="host_only",
+                    enable_qq=bool(args.qq),
+                )
+            return asyncio.run(_run_serve(args))
+        except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, OSError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 0
+    if args.command == "shell":
+        try:
+            if args.shell_kind == "qq":
+                return asyncio.run(_run_shell_qq(args))
+            if args.shell_kind == "cli":
+                return asyncio.run(_run_shell_cli(args))
+            if args.shell_kind == "chat":
+                if args.data_dir:
+                    cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
+                    return run_desktop_chat(
+                        cfg,
+                        data_dir=args.data_dir,
+                        env_path=args.env,
+                        channel=args.channel,
+                        attach_mode="attach_only",
+                        gateway_url=args.gateway,
+                    )
+                pm = ProfileManager(args.data_root)
+                info = pm.resolve_for_chat(args.env_name)
+                cfg = LabConfig.load(args.env, profile_dir=info.path)
+                return run_desktop_chat(
+                    cfg,
+                    data_dir=info.path,
+                    profile_manager=pm,
+                    profile_name=info.name,
+                    env_path=args.env,
+                    channel=args.channel,
+                    attach_mode="attach_only",
+                    gateway_url=args.gateway,
+                )
+            print("错误：请指定外设壳类型（qq、chat 或 cli）", file=sys.stderr)
+            return 2
+        except (ValueError, FileNotFoundError, ConnectionError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 1
         except KeyboardInterrupt:
             return 0
     if args.command == "chat":
-        cfg = LabConfig.load(args.env)
         try:
+            mode = "attach_only" if (args.attach or args.gateway) else "auto"
             if args.data_dir:
+                cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
                 return run_desktop_chat(
                     cfg,
                     backend=args.backend,
@@ -292,9 +588,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     enable_lab=not args.no_lab,
                     lab_port=args.lab_port,
                     random_env=args.random_env,
+                    env_path=args.env,
+                    channel=args.channel,
+                    attach_mode=mode,
+                    gateway_url=args.gateway,
+                    enable_qq=bool(args.qq),
                 )
             pm = ProfileManager(args.data_root)
             info = pm.resolve_for_chat(args.env_name)
+            cfg = LabConfig.load(args.env, profile_dir=info.path)
             return run_desktop_chat(
                 cfg,
                 backend=args.backend,
@@ -308,8 +610,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile_name=info.name,
                 shared_gmail_dir=pm.shared_gmail_dir,
                 seed_default_drive=False,
+                env_path=args.env,
+                channel=args.channel,
+                attach_mode=mode,
+                gateway_url=args.gateway,
+                enable_qq=bool(args.qq),
             )
-        except (ValueError, FileNotFoundError) as exc:
+        except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 1
         except KeyboardInterrupt:

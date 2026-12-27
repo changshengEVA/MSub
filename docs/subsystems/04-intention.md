@@ -10,8 +10,9 @@
 
 | `kind` | 模式 | `p0` | 默认 `u0` | 台上 `τP` | 台下 `τκ` | 默认 `τR` | 默认 `κ` | `payload` 字段 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `episodic_intention` | 普通在途意图 | `0.85` | `0.50` | `30 s` | `2 h` (`7,200,000 ms`) | `60 s` (`60,000 ms`) | `0.45` | `text`, `cue`, `cue_keywords` |
-| `episodic_intention` | 带线索潜伏意图（`cue` 非空） | `0.85` | `0.10` | `30 s` | `2 h` | `60 s` | `0.10` | `text`, `cue`, `cue_keywords` |
+| `episodic_intention` | 普通在途意图（手动 `add`） | `0.85` | `0.50` | `30 s` | `2 h` (`7,200,000 ms`) | `60 s` (`60,000 ms`) | `0.45` | `text`, `goal`, `progress`, `progress_steps`, `cue`, `cue_keywords` |
+| `episodic_intention` | 带线索潜伏意图（`cue` 非空） | `0.85` | `0.10` | `30 s` | `2 h` | `60 s` | `0.10` | 同上 |
+| `episodic_intention` | 内生立项意图（`autonomous=True`） | `0.85` | `0.10` | `30 s` | `2 h` | `60 s` | `0.45`（无 cue）/ `0.15`（有 cue） | 同上 + `autonomous=True`（创建时锚定 `last_fired_ms=now, fired_count=1` 避免当轮抢断） |
 
 > **未上台不入 `Stage`**：临时意图创建时 `stage_onset_ms = None`，在台下潜伏期间 `P(t) == 0.0`——既不抬高实时门槛 `Θ(t)`，也不泄露进意识流 Prompt；仅当赢得广播或命中线索重武装夺冠后才上台留痕 `30 s`。
 
@@ -22,11 +23,13 @@
   - `close(signal_id)`：置 `κ ← 0.0` 并通知容器。
   - `refresh(signal_id)`：将 `onset_ms` 与 `last_fired_ms` 刷新为当前时刻，`fired_count = max(1, fired_count)` 并通知容器（在途推进保鲜，避免正在顺畅干活时反复催促）。
 - **广播反应（`on_broadcast`）**（[intention.py](../../src/m_agent/subsystems/intention.py)）：
-  - 若焦点为 `SENSORY_ONSET` 且某条未闭合（`κ > 0`）意图的 `cue_keywords` **全部为焦点文本的子串** → **重武装点火**：`last_fired_ms=None, onset_ms=now, u0=0.80, κ=max(κ, 0.45)` 并通知容器；
+  - 跳过尚在刹车窗内的预备态发言 `VOLITION`（`is_unclosed and fired_count < 2` 且非工具调用）；
+  - 若焦点为非工具返回 `SENSORY_ONSET` 且某条未闭合（`κ > 0`）意图的 `cue_keywords` **全部为焦点文本的子串** → **重武装点火**：`last_fired_ms=None, onset_ms=now, u0=0.80, κ=max(κ, 0.45)` 并通知容器；
   - 对非自身相关广播运行两级本地自治门控（[resolution.py](../../src/m_agent/subsystems/resolution.py)）：
     - 先经 `RelevanceScorer`（离线 `KeywordRelevanceScorer` / 在线 `EmbeddingRelevanceScorer`）初筛相关性；
-    - 对高相关 `SENSORY_ONSET` / `VOLITION`（排除未完成工具调用）再经 `ClosureJudge`（离线 `RuleClosureJudge` / 在线 `LLMClosureJudge`）异步确认达成/取消后自主置 `κ ← 0.0`；
-    - 对高相关 `THOUGHT` / `VOLITION` / `EFFERENCE_COPY` 未闭合项自动刷新 `onset_ms` 与 `last_fired_ms`（在途推进保鲜）。
+    - 对高相关 `SENSORY_ONSET`（排除工具/工作返回）/ `VOLITION`（排除工具请求）再经 `ClosureJudge` 异步确认达成/取消后自主置 `κ ← 0.0`；
+    - 对高相关 `THOUGHT` / `VOLITION`（含工具调用）/ `EFFERENCE_COPY` 以及 `channel in ("tool", "work")` 的 `SENSORY_ONSET` 更新 `progress`、`progress_steps` 与合成展示 `text = f"{goal}（进展：{progress}）"`，刷新 `onset_ms` 与 `last_fired_ms`，并**同步刷新 `stage_onset_ms = t_now`** 让最新进展以高 `P`、零 `U` 伴随驻留 `Stage` 回显给意识流；
+  - **内生立项（Autonomous Intake）**：当未命中既有项、且文本通过轻量提示词预筛 `has_intention_hint()` 时，异步调用 `IntentionExtractor`（离线 `RuleIntentionExtractor` / 在线 `LLMIntentionExtractor`）识别新的未完成委托或自身承诺；立项前与现有活跃项做归一化/子串与 `_scorer` 去重。
 
 ## 4. 运转流程
 
@@ -52,11 +55,10 @@
 - **Trace 事件**：`SIGNAL_EMITTED`（`episodic_intention`）、`ENVELOPE_UPDATED`（刷新/线索重武装/放电）、`KAPPA_CLOSED`、`IGNITION_BROADCAST`、`SIGNAL_REMOVED`。
 - **实验台表现**：舞台下方蓝色节点 `临时意图`（`#60A5FA` / `#2563EB`）；时间轴「输入」泳道出现蓝色菱形；标签页「挂念·暗流」展示进度条 `U / Θ` 与手动「推进」「闭合」按钮。
 
-## 8. v1 已知局限与待实验问题
+## 8. 已知局限与待实验问题
 
-- **只能由实验者/轨道注入**：v1 中 LLM 无法自己创建新的临时意图；
-- **`cue` 只做子串全匹配**：[intention.py](../../src/m_agent/subsystems/intention.py#L99-L112) 使用 `all(kw in focus_text for kw in keywords)`，没有语义/向量匹配；
-- **离线规则判定仅为降级方案**：真实语境下复杂语义推进/达成判定依赖在线注入的 `EmbeddingRelevanceScorer` 与 `LLMClosureJudge`。
+- **`cue` 只做子串全匹配**：[intention.py](../../src/m_agent/subsystems/intention.py) 使用 `all(kw in focus_text for kw in keywords)`，没有语义/向量匹配；
+- **离线规则提取/判定仅为降级方案**：真实语境下复杂语义立项、推进与达成判定依赖在线注入的 `EmbeddingRelevanceScorer`、`LLMIntentionExtractor` 与 `LLMClosureJudge`。
 
 ## 9. 代码索引
 

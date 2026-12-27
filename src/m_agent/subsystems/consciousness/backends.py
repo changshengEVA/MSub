@@ -8,7 +8,7 @@ from typing import Protocol
 from m_agent.contracts.signals import SignalKind
 from m_agent.subsystems.consciousness.context_pruner import GenerationRequest
 
-_LEADING_ECHO_RE = re.compile(r"^（记忆回声）")
+_LEADING_ECHO_RE = re.compile(r"^（(?:记忆回声|实体认知)(?:[^）]{0,40})）\s*")
 _LEADING_THOUGHT_RE = re.compile(r"^（默念）")
 
 
@@ -42,9 +42,37 @@ class TemplateBackend:
             if str(focus.payload.get("channel", "")) == "dialog":
                 if self._pace_ms > 0:
                     await request.sleep(self._pace_ms)
-                yield f"<volition>（回应）收到：『{snippet}』</volition>"
+                origin = str(focus.payload.get("origin") or "").strip().lower()
+                if origin:
+                    yield f'<volition channel="{origin}">（回应）收到：『{snippet}』</volition>'
+                else:
+                    yield f"<volition>（回应）收到：『{snippet}』</volition>"
         elif focus.kind == SignalKind.MEMORY_ECHO:
             core = _LEADING_ECHO_RE.sub("", text).strip()
+            if focus.payload.get("echo_mode") == "entity_cognition":
+                reply_id = str(focus.payload.get("reply_to") or "").strip()
+                dialog_item = next(
+                    (
+                        item
+                        for item in request.stage
+                        if item.signal_id == reply_id
+                        and item.kind == SignalKind.SENSORY_ONSET
+                        and str(item.payload.get("channel", "")) == "dialog"
+                    ),
+                    None,
+                )
+                yield f"<thought>（默念）认出实体：{_truncate(core, 18)}</thought>"
+                if dialog_item is not None:
+                    d_text = str(dialog_item.payload.get("text", "")).strip()
+                    snippet = _truncate(d_text, 16)
+                    if self._pace_ms > 0:
+                        await request.sleep(self._pace_ms)
+                    origin = str(dialog_item.payload.get("origin") or "").strip().lower()
+                    if origin:
+                        yield f'<volition channel="{origin}">（回应）收到：『{snippet}』</volition>'
+                    else:
+                        yield f"<volition>（回应）收到：『{snippet}』</volition>"
+                return
             yield f"<thought>（默念）想起来了：关于『{_truncate(core, 14)}』</thought>"
         elif focus.kind in (SignalKind.EPISODIC_INTENTION, SignalKind.LONG_TERM_DRIVE):
             yield f"<thought>（默念）又想起：『{_truncate(text, 16)}』</thought>"

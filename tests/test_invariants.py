@@ -268,7 +268,7 @@ def test_invariant_6_pruner_drops_evaporated_thoughts() -> None:
     clock = VirtualClock(0)
     sensory = SensorySubsystem()
     recorder = _DistinctBackend()
-    consciousness = ConsciousnessSubsystem(recorder)
+    consciousness = ConsciousnessSubsystem(recorder, startup_latency_ms=0)
     UnconsciousContainer(clock, [sensory, consciousness])
 
     sensory.ingest("第一句话", channel="dialog")
@@ -320,7 +320,7 @@ def test_offstage_latent_signals_never_leak_into_stage_prompt_or_theta() -> None
     drive = DriveSubsystem()
     intention = IntentionSubsystem()
     backend = _CaptureBackend()
-    cons = ConsciousnessSubsystem(backend)
+    cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
     container = UnconsciousContainer(clock, [sensory, drive, intention, cons])
 
     # Latent off-stage drive and unmatched cue intention.
@@ -407,7 +407,7 @@ def test_consciousness_interrupt_baton_and_rebound() -> None:
     clock = VirtualClock(0)
     sensory = SensorySubsystem()
     backend = TemplateBackend(pace_ms=600)
-    consciousness = ConsciousnessSubsystem(backend)
+    consciousness = ConsciousnessSubsystem(backend, startup_latency_ms=0)
     action = ActionSubsystem()
     container = UnconsciousContainer(clock, [sensory, consciousness, action])
 
@@ -442,7 +442,7 @@ def test_consciousness_interrupt_baton_and_rebound() -> None:
     clock_b = VirtualClock(0)
     sensory_b = SensorySubsystem()
     rec_b = _SlowReboundBackend()
-    cons_b = ConsciousnessSubsystem(rec_b)
+    cons_b = ConsciousnessSubsystem(rec_b, startup_latency_ms=0)
     UnconsciousContainer(clock_b, [sensory_b, cons_b])
 
     sensory_b.ingest("触发问题", channel="env")
@@ -470,7 +470,7 @@ def test_consciousness_interrupt_baton_and_rebound() -> None:
     clock2 = VirtualClock(0)
     sensory2 = SensorySubsystem()
     rec2 = _OpenOnceBackend()
-    cons2 = ConsciousnessSubsystem(rec2)
+    cons2 = ConsciousnessSubsystem(rec2, startup_latency_ms=0)
     UnconsciousContainer(clock2, [sensory2, cons2])
 
     sensory2.ingest("触发问题", channel="env")
@@ -500,7 +500,7 @@ def test_persona_injection_preserves_protocol_and_zero_theta_inflation() -> None
     clock = VirtualClock(0)
     sensory = SensorySubsystem()
     backend = _CaptureBackend()
-    cons = ConsciousnessSubsystem(backend, persona="说话简短温和，像熟人夜聊。")
+    cons = ConsciousnessSubsystem(backend, persona="说话简短温和，像熟人夜聊。", startup_latency_ms=0)
     container = UnconsciousContainer(clock, [sensory, cons])
 
     sensory.ingest("夜深了", channel="dialog")

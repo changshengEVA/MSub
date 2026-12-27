@@ -237,9 +237,11 @@ class UnconsciousContainer:
                     continue
 
                 # Atomic ignition transaction order:
-                # 1. Activate winner on stage AFTER valve decision (zero self-suppression).
+                # 1. Activate winner on stage AFTER valve decision (zero self-suppression),
+                #    and increment fired_count before sampling so snapshot reflects this firing.
                 winner = decision.winner_env
                 winner.stage_onset_ms = now_ms
+                winner.fired_count += 1
 
                 # 2. Freeze Stage & Focus snapshot (winner is now on stage).
                 stage = StageSampler.sample(collected, now_ms, self._params)
@@ -257,8 +259,7 @@ class UnconsciousContainer:
                     stage=stage,
                 )
 
-                # 3. Container-level discharge BEFORE fan-out.
-                winner.fired_count += 1
+                # 3. Container-level discharge anchor BEFORE fan-out.
                 winner.last_fired_ms = now_ms
 
                 # 4. Audit log (IGNITION_BROADCAST + ENVELOPE_UPDATED for discharged envelope).
@@ -270,6 +271,7 @@ class UnconsciousContainer:
                         "focus_id": focus.signal_id,
                         "focus_source": focus.source,
                         "focus_kind": focus.kind.value if hasattr(focus.kind, "value") else str(focus.kind),
+                        "fired_count": int(focus.fired_count),
                         "u": float(decision.winner_u),
                         "theta": float(decision.threshold_theta),
                         "stage_p_sum": float(decision.stage_p_sum),

@@ -5,11 +5,18 @@ import asyncio
 from pathlib import Path
 import threading
 from typing import Any
+from urllib.parse import urlsplit
 
-from m_agent.adapters import LabConfig
-from m_agent.chat.bridge import DesktopChatBridge
+from m_agent.adapters import LabConfig, QQShellConfig
+from m_agent.chat.bridge import (
+    DEFAULT_CHAT_CHANNEL,
+    DEFAULT_CHAT_CHANNEL_DESC,
+    DesktopChatBridge,
+    _RemoteBrainMirror,
+)
 from m_agent.lab import LabServer, LabSession
-from m_agent.profiles import ProfileManager
+from m_agent.profiles import ProfileManager, discover_running_brain
+from m_agent.shells import GatewayShellClient, OneBotQQShell
 
 _CHAT_HTML_PATH = Path(__file__).resolve().parent / "chat.html"
 
@@ -26,8 +33,57 @@ def resolve_chat_backend(requested: str, config: LabConfig) -> str:
     return requested
 
 
+def _gateway_to_lab_url(gw_url: str) -> str:
+    parsed = urlsplit(str(gw_url).strip())
+    scheme = "https" if parsed.scheme == "wss" else "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return f"{scheme}://{host}:{port}"
+
+
+def _probe_lab_state(lab_url: str, timeout: float = 0.8) -> dict[str, Any] | None:
+    import json
+    from urllib.request import ProxyHandler, build_opener
+
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(f"{lab_url.rstrip('/')}/api/state", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data if isinstance(data, dict) and data.get("session_id") else None
+    except (OSError, ValueError):
+        return None
+
+
+def _probe_online_channels(lab_url: str, timeout: float = 0.8) -> dict[str, str]:
+    import json
+    from urllib.request import ProxyHandler, build_opener
+
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(f"{lab_url.rstrip('/')}/api/shells", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        shells = data.get("shells") if isinstance(data, dict) else None
+        channels = shells.get("channels") if isinstance(shells, dict) else None
+        return dict(channels) if isinstance(channels, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _probe_profiles_enabled(lab_url: str, timeout: float = 0.8) -> bool:
+    import json
+    from urllib.request import ProxyHandler, build_opener
+
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(f"{lab_url.rstrip('/')}/api/profiles", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return bool(data.get("enabled")) if isinstance(data, dict) else False
+    except (OSError, ValueError):
+        return False
+
+
 class BackgroundChatRuntime:
-    """Runs LabSession (+ optional LabServer) on a dedicated asyncio background thread."""
+    """Runs desktop chat either attached as a thin shell to an existing brain or hosting one."""
 
     def __init__(
         self,
@@ -44,8 +100,15 @@ class BackgroundChatRuntime:
         profile_name: str | None = None,
         shared_gmail_dir: str | Path | None = None,
         seed_default_drive: bool = False,
+        env_path: str | Path | None = None,
+        channel: str = DEFAULT_CHAT_CHANNEL,
+        channel_description: str = DEFAULT_CHAT_CHANNEL_DESC,
+        attach_mode: str = "auto",
+        gateway_url: str | None = None,
+        enable_qq: bool = False,
     ) -> None:
         self._config = config
+        self._auto_backend = backend == "auto"
         self._backend = resolve_chat_backend(backend, config)
         self._memory = memory
         self._data_dir = Path(data_dir)
@@ -57,21 +120,44 @@ class BackgroundChatRuntime:
         self._profile_name = profile_name
         self._shared_gmail_dir = Path(shared_gmail_dir) if shared_gmail_dir is not None else None
         self._seed_default_drive = bool(seed_default_drive)
+        self._env_path = Path(env_path) if env_path is not None else None
+        self._channel = str(channel or DEFAULT_CHAT_CHANNEL).strip().lower() or DEFAULT_CHAT_CHANNEL
+        self._channel_description = str(channel_description or DEFAULT_CHAT_CHANNEL_DESC).strip()
+        self._attach_mode = str(attach_mode or "auto").strip().lower()
+        self._requested_gateway_url = str(gateway_url).strip() if gateway_url else None
+        self._enable_qq = bool(enable_qq)
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._stop_event: asyncio.Event | None = None
         self._startup_error: BaseException | None = None
+        self._attached: bool = False
+        self._gateway_url: str | None = None
 
         self.session: LabSession | None = None
         self.server: LabServer | None = None
         self.lab_url: str | None = None
+        self.shell_client: GatewayShellClient | None = None
+        self.qq_shell: OneBotQQShell | None = None
+        self.remote: _RemoteBrainMirror | None = None
         self.bridge: DesktopChatBridge | None = None
 
     @property
     def backend(self) -> str:
         return self._backend
+
+    @property
+    def is_attached(self) -> bool:
+        return self._attached
+
+    @property
+    def channel(self) -> str:
+        return self._channel
+
+    @property
+    def gateway_url(self) -> str | None:
+        return self._gateway_url
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
@@ -116,49 +202,200 @@ class BackgroundChatRuntime:
                 pass
             loop.close()
 
+    def _make_shell_client(self, gw_url: str) -> GatewayShellClient:
+        return GatewayShellClient(
+            gw_url,
+            channels={self._channel: self._channel_description},
+            channel_meta={
+                self._channel: {
+                    "scope": "private",
+                    "platform": "desktop",
+                    "bound_role": "owner",
+                }
+            },
+            modalities=("text",),
+            log=lambda _msg: None,
+        )
+
     async def _run_async(self, loop: asyncio.AbstractEventLoop) -> None:
         stop_event = asyncio.Event()
         self._stop_event = stop_event
+        shell_task: asyncio.Task[None] | None = None
+        qq_task: asyncio.Task[None] | None = None
 
-        session = await LabSession.create(
-            self._config,
-            backend=self._backend,
-            memory=self._memory,
-            data_dir=self._data_dir,
-            env_random=self._random_env,
-            seed_default_drive=self._seed_default_drive,
-            profile_name=self._profile_name,
-            shared_gmail_dir=self._shared_gmail_dir,
-            fallback_persona_root=(self._profile_manager.root_dir if self._profile_manager is not None else None),
-        )
-        self.session = session
+        attach_target: tuple[str, str] | None = None
+        if self._requested_gateway_url or self._attach_mode == "attach_only":
+            if self._requested_gateway_url:
+                gw_url = self._requested_gateway_url
+                lab_url = _gateway_to_lab_url(gw_url)
+            else:
+                found = discover_running_brain(self._data_dir)
+                if found is not None:
+                    lab_url = str(found["lab_url"])
+                    gw_url = str(found["gateway_url"])
+                else:
+                    connect_host = "127.0.0.1" if self._host in ("0.0.0.0", "::", "") else self._host
+                    lab_url = f"http://{connect_host}:{self._lab_port}"
+                    gw_url = f"ws://{connect_host}:{self._lab_port}/ws/shell"
+            if await asyncio.to_thread(_probe_lab_state, lab_url) is None:
+                raise ConnectionError(
+                    f"未检测到正在运行的常驻大脑（{gw_url}），请先启动 serve 或去掉 --attach"
+                )
+            attach_target = (lab_url, gw_url)
+        elif self._attach_mode == "auto" and self._enable_lab:
+            found = await asyncio.to_thread(discover_running_brain, self._data_dir)
+            if found is not None:
+                attach_target = (str(found["lab_url"]), str(found["gateway_url"]))
 
-        if self._enable_lab:
-            server = LabServer(session, host=self._host, port=self._lab_port)
-            try:
-                await server.start()
-            except OSError:
-                server = LabServer(session, host=self._host, port=0)
-                await server.start()
-            self.server = server
-            self.lab_url = f"http://{self._host}:{server.bound_port}"
+        if attach_target is not None:
+            lab_url, gw_url = attach_target
+            self._attached = True
+            self.lab_url = lab_url
+            self._gateway_url = gw_url
 
-        self.bridge = DesktopChatBridge(
-            session,
-            loop,
-            lab_url=self.lab_url,
-            profile_manager=self._profile_manager,
-        )
+            remote = _RemoteBrainMirror(lab_url)
+            remote.profiles_enabled = await asyncio.to_thread(_probe_profiles_enabled, lab_url)
+            remote.start()
+            self.remote = remote
+
+            shell_client = self._make_shell_client(gw_url)
+            self.shell_client = shell_client
+            shell_task = asyncio.create_task(shell_client.run_forever())
+
+            await asyncio.wait_for(shell_client.connected_event.wait(), timeout=5.0)
+            await asyncio.wait_for(remote.ready_event.wait(), timeout=5.0)
+
+            self.bridge = DesktopChatBridge(
+                None,
+                loop,
+                lab_url=lab_url,
+                shell_client=shell_client,
+                remote=remote,
+                local_channel=self._channel,
+            )
+        else:
+            self._attached = False
+            session = await LabSession.create(
+                self._config,
+                backend=self._backend,
+                memory=self._memory,
+                data_dir=self._data_dir,
+                env_random=self._random_env,
+                seed_default_drive=self._seed_default_drive,
+                profile_name=self._profile_name,
+                shared_gmail_dir=self._shared_gmail_dir,
+                fallback_persona_root=(self._profile_manager.root_dir if self._profile_manager is not None else None),
+                env_path=self._env_path,
+                auto_backend=self._auto_backend,
+            )
+            self.session = session
+
+            if self._enable_lab:
+                server = LabServer(
+                    session,
+                    host=self._host,
+                    port=self._lab_port,
+                    profile_manager=self._profile_manager,
+                )
+                try:
+                    await server.start()
+                except OSError:
+                    server = LabServer(
+                        session,
+                        host=self._host,
+                        port=0,
+                        profile_manager=self._profile_manager,
+                    )
+                    await server.start()
+                self.server = server
+                connect_host = "127.0.0.1" if self._host in ("0.0.0.0", "::", "") else self._host
+                self.lab_url = f"http://{connect_host}:{server.bound_port}"
+                self._gateway_url = f"ws://{connect_host}:{server.bound_port}/ws/shell"
+
+                shell_client = self._make_shell_client(self._gateway_url)
+                self.shell_client = shell_client
+                shell_task = asyncio.create_task(shell_client.run_forever())
+                await asyncio.wait_for(shell_client.connected_event.wait(), timeout=5.0)
+            else:
+                desktop_meta = {
+                    "modalities": ["text"],
+                    "channels": {self._channel: self._channel_description},
+                    "channel_meta": {
+                        self._channel: {
+                            "scope": "private",
+                            "platform": "desktop",
+                            "bound_role": "owner",
+                        }
+                    },
+                    "identities": [],
+                }
+                session.set_available_channels(
+                    {self._channel: self._channel_description},
+                    reality_state=desktop_meta,
+                )
+                session.subscribe_reset(
+                    lambda: session.set_available_channels(
+                        {self._channel: self._channel_description},
+                        reality_state=desktop_meta,
+                    )
+                )
+
+            self.bridge = DesktopChatBridge(
+                session,
+                loop,
+                lab_url=self.lab_url,
+                profile_manager=self._profile_manager,
+                shell_client=self.shell_client,
+                local_channel=self._channel,
+            )
+
+        if self._enable_qq and self._gateway_url:
+            qcfg = self._config.qq
+            online = (
+                await asyncio.to_thread(_probe_online_channels, self.lab_url)
+                if (self._attached and self.lab_url)
+                else (self.server.gateway.online_channels if self.server is not None else {})
+            )
+            if qcfg.channel not in online:
+                qq_cfg = QQShellConfig(
+                    ws_url=qcfg.ws_url,
+                    token=qcfg.token,
+                    primary_user=qcfg.primary_user,
+                    allowed_users=qcfg.allowed_users,
+                    allowed_groups=qcfg.allowed_groups,
+                    gateway_url=self._gateway_url,
+                    channel=qcfg.channel,
+                )
+                qq_shell = OneBotQQShell(qq_cfg)
+                self.qq_shell = qq_shell
+                qq_task = asyncio.create_task(qq_shell.run_forever())
+
         self._ready.set()
 
         try:
             await stop_event.wait()
         finally:
+            if self.qq_shell is not None:
+                self.qq_shell.stop()
+                self.qq_shell = None
+            if qq_task is not None:
+                qq_task.cancel()
+                await asyncio.gather(qq_task, return_exceptions=True)
+            if self.shell_client is not None:
+                await self.shell_client.close()
+                self.shell_client = None
+            if shell_task is not None:
+                shell_task.cancel()
+                await asyncio.gather(shell_task, return_exceptions=True)
+            if self.remote is not None:
+                await self.remote.stop()
+                self.remote = None
             if self.server is not None:
                 await self.server.close()
                 self.server = None
             elif self.session is not None:
                 self.session.close()
+            self.session = None
 
     def stop(self, timeout: float = 5.0) -> None:
         loop = self._loop
@@ -419,8 +656,13 @@ def run_desktop_chat(
     profile_name: str | None = None,
     shared_gmail_dir: str | Path | None = None,
     seed_default_drive: bool = False,
+    env_path: str | Path | None = None,
+    channel: str = DEFAULT_CHAT_CHANNEL,
+    attach_mode: str = "auto",
+    gateway_url: str | None = None,
+    enable_qq: bool = False,
 ) -> int:
-    """Launch the standalone desktop chat window with an optional background LabServer."""
+    """Launch the standalone desktop chat window as a thin shell (auto-attaching or hosting)."""
     runtime = BackgroundChatRuntime(
         config,
         backend=backend,
@@ -434,15 +676,23 @@ def run_desktop_chat(
         profile_name=profile_name,
         shared_gmail_dir=shared_gmail_dir,
         seed_default_drive=seed_default_drive,
+        env_path=env_path,
+        channel=channel,
+        attach_mode=attach_mode,
+        gateway_url=gateway_url,
+        enable_qq=enable_qq,
     )
     bridge = runtime.start()
     try:
         info = bridge.get_init()
-        line = f"M-Agent chat: backend={info['backend_name']}"
+        mode_str = "attached" if runtime.is_attached else "hosted"
+        line = f"M-Agent chat ({mode_str}, ch={runtime.channel}): backend={info['backend_name']}"
         if info.get("profile_name"):
             line += f"  env={info['profile_name']}"
         if runtime.lab_url:
             line += f"  lab={runtime.lab_url}"
+        if runtime.qq_shell is not None:
+            line += "  qq=on"
         print(line, flush=True)
 
         try:

@@ -1,6 +1,7 @@
 """Action subsystem claiming only VOLITION broadcasts (speech or async tool execution)."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 import inspect
 from typing import Any
@@ -30,6 +31,9 @@ class ActionSubsystem(BaseSubsystem):
         self._tools: dict[str, ToolHandler] = {
             k.strip().lower(): v for k, v in (tools or {}).items() if str(k).strip()
         }
+        self._out_seq: int = 0
+        self._speech_copies: dict[str, str] = {}
+        self._executed_volition_ids: OrderedDict[str, None] = OrderedDict()
         self.outputs: list[tuple[int, str, dict[str, Any]]] = []
         self.tool_calls: list[tuple[int, str, str, dict[str, Any]]] = []
 
@@ -44,6 +48,108 @@ class ActionSubsystem(BaseSubsystem):
         if not clean:
             raise ValueError("Tool name must be non-empty")
         self._tools[clean] = handler
+
+    def _get_speech_copy_env(self, output_id: str) -> Any:
+        sid = self._speech_copies.get(str(output_id or "").strip())
+        if not sid:
+            return None
+        env = self._store.get(sid)
+        if env is None:
+            self._speech_copies.pop(output_id, None)
+        return env
+
+    def get_speech_copy_info(self, output_id: str) -> dict[str, Any] | None:
+        """Read-only lookup of a live speech EFFERENCE_COPY payload (e.g. channel, focus_id)."""
+        env = self._get_speech_copy_env(output_id)
+        if env is None or not isinstance(env.payload, Mapping):
+            return None
+        return dict(env.payload)
+
+    def hold_speech_output(
+        self,
+        output_id: str,
+        *,
+        in_flight_tau_p_ms: float = 30_000.0,
+    ) -> bool:
+        """Keep an in-flight speech EFFERENCE_COPY alive while an external shell is speaking."""
+        env = self._get_speech_copy_env(output_id)
+        if env is None:
+            return False
+        now = self.ctx.now_ms()
+        env.onset_ms = now
+        env.stage_onset_ms = now
+        env.tau_p_ms = float(in_flight_tau_p_ms)
+        new_payload = dict(env.payload) if isinstance(env.payload, Mapping) else {}
+        new_payload["in_flight"] = True
+        env.payload = new_payload
+        self.ctx.notify_signal_changed()
+        return True
+
+    def complete_speech_output(
+        self,
+        output_id: str,
+        *,
+        interrupted: bool = False,
+        spoken_text: str | None = None,
+        post_tau_p_ms: float = 6000.0,
+    ) -> bool:
+        """Finalize (or truncate on barge-in) a speech EFFERENCE_COPY when playback ends."""
+        clean_id = str(output_id or "").strip()
+        env = self._get_speech_copy_env(clean_id)
+        if env is None:
+            return False
+        now = self.ctx.now_ms()
+        env.onset_ms = now
+        env.stage_onset_ms = now
+        env.tau_p_ms = float(post_tau_p_ms)
+        new_payload = dict(env.payload) if isinstance(env.payload, Mapping) else {}
+        new_payload.pop("in_flight", None)
+        if interrupted:
+            actual = str(spoken_text or "").strip()
+            new_payload["interrupted"] = True
+            new_payload["spoken_text"] = actual
+            new_payload["text"] = (
+                f"（动作副本）说话中途被打断，仅说出：{actual}"
+                if actual
+                else "（动作副本）刚要开口即被打断（未发出声音）"
+            )
+        else:
+            new_payload["delivered"] = True
+        env.payload = new_payload
+        self._speech_copies.pop(clean_id, None)
+        self.ctx.notify_signal_changed()
+        return True
+
+    def fail_speech_output(
+        self,
+        output_id: str,
+        reason: str,
+        *,
+        post_tau_p_ms: float = 6000.0,
+    ) -> bool:
+        """Mark a speech EFFERENCE_COPY as blocked/undelivered."""
+        clean_id = str(output_id or "").strip()
+        env = self._get_speech_copy_env(clean_id)
+        if env is None:
+            return False
+        now = self.ctx.now_ms()
+        env.onset_ms = now
+        env.stage_onset_ms = now
+        env.tau_p_ms = float(post_tau_p_ms)
+        new_payload = dict(env.payload) if isinstance(env.payload, Mapping) else {}
+        new_payload.pop("in_flight", None)
+        new_payload["failed"] = True
+        new_payload["failure_reason"] = str(reason)
+        ch = str(new_payload.get("channel") or "").strip()
+        new_payload["text"] = (
+            f"（动作副本）向[{ch}]外显发送受阻：{reason}"
+            if ch
+            else f"（动作副本）外显发送受阻：{reason}"
+        )
+        env.payload = new_payload
+        self._speech_copies.pop(clean_id, None)
+        self.ctx.notify_signal_changed()
+        return True
 
     def on_broadcast(self, packet: BroadcastPacket, ctx: RuntimeContext) -> None:
         focus = packet.focus
@@ -107,17 +213,46 @@ class ActionSubsystem(BaseSubsystem):
             ctx.spawn(_run_tool())
             return
 
-        self.outputs.append((packet.timestamp_ms, text, meta))
-        if self._sink is not None:
-            self._sink(text, meta)
+        # Two-stage volition brake window (Free Won't): wait until the second threshold crossing.
+        if focus.is_unclosed and focus.fired_count < 2:
+            return
+        if focus.signal_id in self._executed_volition_ids:
+            return
+        self._executed_volition_ids[focus.signal_id] = None
+        while len(self._executed_volition_ids) > 512:
+            self._executed_volition_ids.popitem(last=False)
 
+        self._out_seq += 1
+        output_id = f"out:{self._out_seq}"
+        channel = str(focus.payload.get("channel") or "").strip().lower() or None
+        emotion = str(focus.payload.get("emotion") or "").strip().lower() or None
+        reply_to = str(focus.payload.get("reply_to") or "").strip()
+
+        meta["output_id"] = output_id
+        if channel is not None:
+            meta["channel"] = channel
+        if emotion is not None:
+            meta["emotion"] = emotion
+        if reply_to:
+            meta["reply_to"] = reply_to
+
+        copy_text = (
+            f"（动作副本）正在向[{channel}]说出：{text}"
+            if channel
+            else f"（动作副本）正在说出：{text}"
+        )
         payload = {
-            "text": f"（动作副本）正在说出：{text}",
+            "text": copy_text,
             "spoken_text": text,
             "focus_id": focus.signal_id,
+            "output_id": output_id,
         }
+        if channel is not None:
+            payload["channel"] = channel
+        if emotion is not None:
+            payload["emotion"] = emotion
 
-        self.emit(
+        copy_env = self.emit(
             SignalKind.EFFERENCE_COPY,
             payload,
             p0=0.85,
@@ -127,3 +262,13 @@ class ActionSubsystem(BaseSubsystem):
             kappa=0.0,
             stage_onset_ms=ctx.now_ms(),
         )
+
+        # Prune stale speech copy mappings before registering the new output_id.
+        stale_keys = [oid for oid, sid in self._speech_copies.items() if self._store.get(sid) is None]
+        for oid in stale_keys:
+            self._speech_copies.pop(oid, None)
+        self._speech_copies[output_id] = copy_env.signal_id
+
+        self.outputs.append((packet.timestamp_ms, text, meta))
+        if self._sink is not None:
+            self._sink(text, meta)

@@ -27,6 +27,7 @@ def _snapshot_of(env: SignalEnvelope, presence_p: float, t_ms: int) -> StageItem
         presence_p=presence_p,
         is_unclosed=kappa_at(env, t_ms) > 0.0,
         payload=_freeze_payload(env.payload),
+        fired_count=int(env.fired_count),
     )
 
 
