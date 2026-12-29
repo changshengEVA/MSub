@@ -13,19 +13,19 @@ from msub.core import UnconsciousContainer, VirtualClock
 from msub.lab import LabSession
 from msub.subsystems import (
     ActionSubsystem,
-    ConsciousnessSubsystem,
+    ReasoningSubsystem,
     EmbeddingMemoryStore,
     InMemoryArchiveStore,
     KeywordMemoryStore,
     MemorySubsystem,
-    SensorySubsystem,
+    TextSensorySubsystem,
     SqliteMarkdownArchiveStore,
 )
-from msub.subsystems.consciousness.clause_parser import ClauseParser
+from msub.subsystems.reasoning.clause_parser import ClauseParser
 
 
 class _ScriptedBackend:
-    """Minimal deterministic ConsciousnessBackend returning scripted chunks per call."""
+    """Minimal deterministic ReasoningBackend returning scripted chunks per call."""
 
     def __init__(self, scripts: list[str]) -> None:
         self._scripts = list(scripts)
@@ -80,7 +80,7 @@ def test_clause_parser_and_action_tool_routing() -> None:
     assert (clauses[5].kind, clauses[5].tool, clauses[5].text) == ("thought", None, "自闭合标签后面没被吞掉。")
 
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     backend = _ScriptedBackend([
         '<volition tool="lookup">三苏祠</volition>',
         "<thought>（默念）收到结果。</thought>",
@@ -90,7 +90,7 @@ def test_clause_parser_and_action_tool_routing() -> None:
         "<thought>（默念）工具报错了。</thought>",
         "<volition>你好</volition>",
     ])
-    consciousness = ConsciousnessSubsystem(backend, startup_latency_ms=0)
+    consciousness = ReasoningSubsystem(backend, startup_latency_ms=0)
     sink_events: list[tuple[str, dict]] = []
 
     def _sink(text: str, meta: dict) -> None:
@@ -99,7 +99,7 @@ def test_clause_parser_and_action_tool_routing() -> None:
     def _tool_result_sink(tool_name: str, result_text: str, meta: dict) -> None:
         sensory.ingest(
             f"（工具返回 · {tool_name}）{result_text}",
-            channel="tool",
+            stimulus_kind="tool",
             extra_payload={"reply_to": meta.get("focus_id", "")},
         )
 
@@ -116,7 +116,7 @@ def test_clause_parser_and_action_tool_routing() -> None:
     action.register_tool("boom", _boom)
     container = UnconsciousContainer(clock, [sensory, consciousness, action])
 
-    sensory.ingest("帮我查查三苏祠", channel="dialog")
+    sensory.ingest("帮我查查三苏祠", stimulus_kind="dialog")
     clock.run_for(500)
 
     # First volition was a tool call: must NOT enter speech outputs.
@@ -125,15 +125,15 @@ def test_clause_parser_and_action_tool_routing() -> None:
     assert any(ev[1].get("tool") == "lookup" for ev in sink_events)
 
     clock.advance_to(120_000)
-    sensory.ingest("试试未注册工具", channel="dialog")
+    sensory.ingest("试试未注册工具", stimulus_kind="dialog")
     clock.run_for(500)
 
     clock.advance_to(240_000)
-    sensory.ingest("试试异常工具", channel="dialog")
+    sensory.ingest("试试异常工具", stimulus_kind="dialog")
     clock.run_for(500)
 
     clock.advance_to(360_000)
-    sensory.ingest("正常打个招呼", channel="dialog")
+    sensory.ingest("正常打个招呼", stimulus_kind="dialog")
     clock.run_for(1500)
 
     efference = [
@@ -146,7 +146,7 @@ def test_clause_parser_and_action_tool_routing() -> None:
         r for r in container.trace.records
         if r.event_type == "SIGNAL_EMITTED"
         and r.data["kind"] == "sensory_onset"
-        and r.data["payload"].get("channel") == "tool"
+        and r.data["payload"].get("stimulus_kind") == "tool"
     ]
     assert any("东坡区" in r.data["payload"]["text"] for r in tool_returns)
     assert any("未注册的工具：missing_tool" in r.data["payload"]["text"] for r in tool_returns)
@@ -158,28 +158,28 @@ def test_episode_buffer_gating_and_max_window_flush() -> None:
     # 1) Lawful silence on high-urgency dialog (closed passive thought, no volition/open/memory echo)
     # MUST NOT pollute long-term store or archive!
     clock_sil = VirtualClock(0)
-    sensory_sil = SensorySubsystem()
+    sensory_sil = TextSensorySubsystem()
     store_sil = KeywordMemoryStore()
     archive_sil = InMemoryArchiveStore()
     memory_sil = MemorySubsystem(store_sil, archive=archive_sil, episode_gap_ms=15_000)
-    cons_sil = ConsciousnessSubsystem(_ScriptedBackend(["<thought>（默念）随便打个招呼，不用回。</thought>"]))
+    cons_sil = ReasoningSubsystem(_ScriptedBackend(["<thought>（默念）随便打个招呼，不用回。</thought>"]))
     UnconsciousContainer(clock_sil, [sensory_sil, cons_sil, memory_sil])
 
-    sensory_sil.ingest("嗯嗯哈哈", channel="dialog")  # u0=0.85, but agent stays silent!
+    sensory_sil.ingest("嗯嗯哈哈", stimulus_kind="dialog")  # u0=0.85, but agent stays silent!
     clock_sil.run_for(20_000)
     assert len(store_sil._entries) == 0
     assert len(archive_sil._entries) == 0
 
     # 2) Unengaged low-urgency env stimulus + closed passive thought -> evaporates without storing.
     clock1 = VirtualClock(0)
-    sensory1 = SensorySubsystem()
+    sensory1 = TextSensorySubsystem()
     store1 = KeywordMemoryStore()
     archive1 = InMemoryArchiveStore()
     memory1 = MemorySubsystem(store1, archive=archive1, episode_gap_ms=15_000)
-    cons1 = ConsciousnessSubsystem(_ScriptedBackend(["<thought>（默念）窗外风声跟我没关系。</thought>"]))
+    cons1 = ReasoningSubsystem(_ScriptedBackend(["<thought>（默念）窗外风声跟我没关系。</thought>"]))
     UnconsciousContainer(clock1, [sensory1, cons1, memory1])
 
-    sensory1.ingest("窗外风吹动了树叶", channel="env")
+    sensory1.ingest("窗外风吹动了树叶", stimulus_kind="env")
     clock1.run_for(20_000)
     assert len(store1._entries) == 0
     assert len(archive1._entries) == 0
@@ -187,14 +187,14 @@ def test_episode_buffer_gating_and_max_window_flush() -> None:
 
     # 3) Curious open thought (kappa > 0) with low-urgency stimulus -> consolidates after 15s.
     clock2 = VirtualClock(0)
-    sensory2 = SensorySubsystem()
+    sensory2 = TextSensorySubsystem()
     store2 = KeywordMemoryStore()
     archive2 = InMemoryArchiveStore()
     memory2 = MemorySubsystem(store2, archive=archive2, episode_gap_ms=15_000)
-    cons2 = ConsciousnessSubsystem(_ScriptedBackend(['<thought open="1">（默念）咦，这个声音挺奇怪？</thought>']))
+    cons2 = ReasoningSubsystem(_ScriptedBackend(['<thought open="1">（默念）咦，这个声音挺奇怪？</thought>']))
     UnconsciousContainer(clock2, [sensory2, cons2, memory2])
 
-    sensory2.ingest("门外传来奇怪的敲击声", channel="env")
+    sensory2.ingest("门外传来奇怪的敲击声", stimulus_kind="env")
     clock2.advance_to(10_000)
     assert len(store2._entries) == 0  # Still debouncing before 15s gap.
     clock2.advance_to(35_000)
@@ -204,11 +204,11 @@ def test_episode_buffer_gating_and_max_window_flush() -> None:
 
     # 4) Engaged dialog + volition -> consolidates; continuous dialog flushes at episode_max_ms=45s.
     clock3 = VirtualClock(0)
-    sensory3 = SensorySubsystem()
+    sensory3 = TextSensorySubsystem()
     store3 = KeywordMemoryStore()
     archive3 = InMemoryArchiveStore()
     memory3 = MemorySubsystem(store3, archive=archive3, episode_gap_ms=15_000, episode_max_ms=45_000)
-    cons3 = ConsciousnessSubsystem(
+    cons3 = ReasoningSubsystem(
         _ScriptedBackend([
             "<volition>我听见了。</volition>",
             "<volition>还在听。</volition>",
@@ -223,7 +223,7 @@ def test_episode_buffer_gating_and_max_window_flush() -> None:
 
     for k in range(6):
         clock3.advance_to(k * 10_000)
-        sensory3.ingest(f"连续对话第{k + 1}句关于架构改造", channel="dialog")
+        sensory3.ingest(f"连续对话第{k + 1}句关于架构改造", stimulus_kind="dialog")
     assert len(store3._entries) >= 1
     assert len(archive3._entries) >= 1
     clock3.advance_to(90_000)
@@ -284,11 +284,11 @@ def test_near_duplicate_merge_and_reload_dedupe(tmp_path: Path) -> None:
 
 def test_physiological_decay_evicts_and_open_thought_triggers_endogenous_deep_recall() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     store = KeywordMemoryStore()
     archive = InMemoryArchiveStore()
     memory = MemorySubsystem(store, archive=archive, episode_gap_ms=15_000)
-    cons = ConsciousnessSubsystem(
+    cons = ReasoningSubsystem(
         _ScriptedBackend([
             "<volition>好的，记下蓝莓芝士蛋糕的配方了。</volition>",
             "<thought>（默念）嗯。</thought>",
@@ -299,7 +299,7 @@ def test_physiological_decay_evicts_and_open_thought_triggers_endogenous_deep_re
     action = ActionSubsystem()
     container = UnconsciousContainer(clock, [sensory, cons, action, memory])
 
-    sensory.ingest("蓝莓芝士蛋糕需要淡奶油和饼干底", channel="dialog")
+    sensory.ingest("蓝莓芝士蛋糕需要淡奶油和饼干底", stimulus_kind="dialog")
     clock.advance_to(20_000)
     assert len(store._entries) == 1
     assert len(archive._entries) == 1
@@ -311,12 +311,12 @@ def test_physiological_decay_evicts_and_open_thought_triggers_endogenous_deep_re
 
     # Advance 5 simulated days -> evicted from active broadcast pool.
     clock.advance_to(5 * 86_400_000)
-    sensory.ingest("今天想做甜点了", channel="env")
+    sensory.ingest("今天想做甜点了", stimulus_kind="env")
     clock.run_for(5_000)
     assert len(store._entries) == 0
 
     # Open seeking thought automatically triggers endogenous ArchiveStore deep recall -> MEMORY_ECHO!
-    sensory.ingest("帮我回想一下蓝莓芝士蛋糕", channel="dialog")
+    sensory.ingest("帮我回想一下蓝莓芝士蛋糕", stimulus_kind="dialog")
     clock.run_for(20_000)
 
     echoes = [
@@ -333,7 +333,7 @@ def test_physiological_decay_evicts_and_open_thought_triggers_endogenous_deep_re
 
 def test_focus_plus_stage_context_retrieval() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     store = KeywordMemoryStore()
     memory = MemorySubsystem(store, min_latency_ms=100, threshold=0.18)
     container = UnconsciousContainer(clock, [sensory, memory])
@@ -342,12 +342,12 @@ def test_focus_plus_stage_context_retrieval() -> None:
     clock.run_for(50)
 
     # First turn puts "三苏祠" into Stage.
-    sensory.ingest("三苏祠", channel="dialog", tau_p_ms=20_000)
+    sensory.ingest("三苏祠", stimulus_kind="dialog", tau_p_ms=20_000)
     clock.advance_to(2_000)
     # Clear refractory so the follow-up tests Stage context boost (focus alone scores ~0.09 < 0.18).
     memory._last_recalled_ms.clear()
 
-    sensory.ingest("那门票多少钱？", channel="dialog")
+    sensory.ingest("那门票多少钱？", stimulus_kind="dialog")
     clock.run_for(2_000)
 
     echoes = [
@@ -413,14 +413,14 @@ def test_email_tool_inflight_efference_and_final_volition_speaks() -> None:
                 yield "<volition>你有两封未读邮件：HR的体检通知和张三的周报汇总。</volition>"
 
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     archive = InMemoryArchiveStore()
     memory = MemorySubsystem(KeywordMemoryStore(), archive=archive)
-    cons = ConsciousnessSubsystem(_EmailBackend(), startup_latency_ms=0)
+    cons = ReasoningSubsystem(_EmailBackend(), startup_latency_ms=0)
     action = ActionSubsystem(
         tool_result_sink=lambda tn, rt, m: sensory.ingest(
             f"（工具返回 · {tn}）{rt}",
-            channel="tool",
+            stimulus_kind="tool",
             extra_payload={"reply_to": m.get("focus_id", "")},
         )
     )
@@ -432,7 +432,7 @@ def test_email_tool_inflight_efference_and_final_volition_speaks() -> None:
     action.register_tool("check_email", _check_email)
     container = UnconsciousContainer(clock, [sensory, memory, cons, action])
 
-    sensory.ingest("帮我看看有什么邮件", channel="dialog")
+    sensory.ingest("帮我看看有什么邮件", stimulus_kind="dialog")
     clock.advance_to(500)
     live_copies = [
         env
@@ -461,11 +461,11 @@ def test_email_tool_inflight_efference_and_final_volition_speaks() -> None:
 
 def test_long_tool_output_extracts_discrete_impressions_and_is_searchable() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     store = KeywordMemoryStore()
     archive = InMemoryArchiveStore()
     memory = MemorySubsystem(store, archive=archive, episode_gap_ms=10_000)
-    cons = ConsciousnessSubsystem(
+    cons = ReasoningSubsystem(
         _ScriptedBackend([
             "<thought>收到邮件列表，记下来。</thought><volition>看到了这几封邮件。</volition>",
         ])
@@ -477,7 +477,7 @@ def test_long_tool_output_extracts_discrete_impressions_and_is_searchable() -> N
         "（工具返回 · gmail_recent）近 30 天共 2 封邮件：\n"
         "- [id=m1] 发件人：HR <hr@example.com> | 主题：下周二入职体检通知 | 摘要：请空腹携带身份证。\n"
         "- [id=m2] 发件人：张三 <z@example.com> | 主题：项目 Alpha 周五评审 | 摘要：请提前审阅 PPT。",
-        channel="tool",
+        stimulus_kind="tool",
     )
     clock.run_for(25_000)
 
@@ -531,18 +531,18 @@ def test_clock_tool_formatting_timezones_and_closed_loop(tmp_path: Path) -> None
 
     # Closed-loop VirtualClock integration with self-closing <volition tool="clock" />.
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     archive = InMemoryArchiveStore()
     memory = MemorySubsystem(KeywordMemoryStore(), archive=archive)
     backend = _ScriptedBackend([
         '<thought>看看时间。</thought><volition tool="clock" />',
         "<thought>知道了。</thought><volition>现在是2026年12月26日星期六13:50:05。</volition>",
     ])
-    cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, startup_latency_ms=0)
     action = ActionSubsystem(
         tool_result_sink=lambda tn, rt, m: sensory.ingest(
             f"（工具返回 · {tn}）{rt}",
-            channel="tool",
+            stimulus_kind="tool",
             extra_payload={"reply_to": m.get("focus_id", "")},
         )
     )
@@ -550,7 +550,7 @@ def test_clock_tool_formatting_timezones_and_closed_loop(tmp_path: Path) -> None
     action.register_tool("clock", clock_tool.read)
     container = UnconsciousContainer(clock, [sensory, memory, cons, action])
 
-    sensory.ingest("现在几点了？", channel="dialog")
+    sensory.ingest("现在几点了？", stimulus_kind="dialog")
     clock.advance_to(40)
     live_copies = [
         env
@@ -575,7 +575,7 @@ def test_clock_tool_formatting_timezones_and_closed_loop(tmp_path: Path) -> None
         for r in container.trace.records
         if r.event_type == "SIGNAL_EMITTED"
         and r.data["kind"] == "sensory_onset"
-        and r.data["payload"].get("channel") == "tool"
+        and r.data["payload"].get("stimulus_kind") == "tool"
     ]
     assert any(
         "2026-12-26 13:50:05" in r.data["payload"]["text"] and "星期六" in r.data["payload"]["text"]
@@ -625,10 +625,10 @@ def test_preloaded_future_timestamp_recall_and_duplicate_text_refractory(tmp_pat
     assert reloaded._entries[0][3].get("_preloaded") is True
 
     clock1 = VirtualClock(78_000_000)
-    sensory1 = SensorySubsystem()
+    sensory1 = TextSensorySubsystem()
     mem1 = MemorySubsystem(reloaded, min_latency_ms=100, recent_exclusion_ms=60_000)
     c1 = UnconsciousContainer(clock1, [sensory1, mem1])
-    sensory1.ingest("刚才听到震动", channel="dialog")
+    sensory1.ingest("刚才听到震动", stimulus_kind="dialog")
     clock1.run_for(500)
     echoes1 = [
         r for r in c1.trace.records
@@ -644,7 +644,7 @@ def test_preloaded_future_timestamp_recall_and_duplicate_text_refractory(tmp_pat
 
     # 2) Two entries with identical text but different entry IDs must only echo once in refractory window.
     clock2 = VirtualClock(0)
-    sensory2 = SensorySubsystem()
+    sensory2 = TextSensorySubsystem()
     store2 = KeywordMemoryStore(merge_threshold=1.1)  # Force two separate IDs with same text.
     mem2 = MemorySubsystem(store2, min_latency_ms=100, refractory_ms=30 * 60_000, threshold=0.25)
     c2 = UnconsciousContainer(clock2, [sensory2, mem2])
@@ -654,7 +654,7 @@ def test_preloaded_future_timestamp_recall_and_duplicate_text_refractory(tmp_pat
     clock2.run_for(50)
     assert len(store2._entries) == 2
 
-    sensory2.ingest("手机震动了一下", channel="dialog")
+    sensory2.ingest("手机震动了一下", stimulus_kind="dialog")
     clock2.run_for(5_000)
     echoes2 = [
         r for r in c2.trace.records

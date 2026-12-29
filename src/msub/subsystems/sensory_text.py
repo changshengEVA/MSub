@@ -13,7 +13,7 @@ from msub.contracts.signals import SignalEnvelope, SignalKind
 from msub.core.dynamics import P_MIN, vitality
 from msub.subsystems.base import BaseSubsystem
 
-_CHANNEL_DEFAULTS: dict[str, tuple[float, float]] = {
+_STIMULUS_KIND_DEFAULTS: dict[str, tuple[float, float]] = {
     "dialog": (0.85, 6000.0),
     "env": (0.62, 5000.0),
     "work": (0.80, 6000.0),
@@ -28,7 +28,7 @@ class TextSensorySubsystem(BaseSubsystem):
 
     modality: str = "text"
 
-    def __init__(self, name: str = "sensory", *, p_min: float = P_MIN) -> None:
+    def __init__(self, name: str = "sensory_text", *, p_min: float = P_MIN) -> None:
         super().__init__(name, p_min=p_min)
         self._p_min = float(p_min)
         self._percept_index: dict[str, str] = {}
@@ -36,7 +36,7 @@ class TextSensorySubsystem(BaseSubsystem):
     def ingest(
         self,
         text: str,
-        channel: str = "dialog",
+        stimulus_kind: str = "dialog",
         *,
         origin: str | None = None,
         u0: float | None = None,
@@ -46,13 +46,15 @@ class TextSensorySubsystem(BaseSubsystem):
         coalesce: bool = False,
         extra_payload: Mapping[str, Any] | None = None,
     ) -> SignalEnvelope:
-        default_u0, default_tau_p = _CHANNEL_DEFAULTS.get(channel, _CHANNEL_DEFAULTS["other"])
+        default_u0, default_tau_p = _STIMULUS_KIND_DEFAULTS.get(
+            stimulus_kind, _STIMULUS_KIND_DEFAULTS["other"]
+        )
         eff_u0 = default_u0 if u0 is None else u0
         eff_tau_p = default_tau_p if tau_p_ms is None else tau_p_ms
 
         payload: dict[str, Any] = dict(extra_payload) if extra_payload else {}
         payload["text"] = str(text)
-        payload["channel"] = str(channel)
+        payload["stimulus_kind"] = str(stimulus_kind)
         payload["modality"] = self.modality
 
         clean_origin = str(origin).strip().lower() if origin is not None else ""

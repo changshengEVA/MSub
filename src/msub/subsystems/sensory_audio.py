@@ -25,7 +25,7 @@ class AuditorySensorySubsystem(BaseSubsystem):
         self,
         text: str,
         *,
-        channel: str = "dialog",
+        stimulus_kind: str = "dialog",
         origin: str | None = None,
         emotion_hint: str | None = None,
         u0: float = 0.85,
@@ -35,7 +35,7 @@ class AuditorySensorySubsystem(BaseSubsystem):
     ) -> SignalEnvelope:
         payload: dict[str, Any] = dict(extra_payload) if extra_payload else {}
         payload["text"] = str(text)
-        payload["channel"] = str(channel)
+        payload["stimulus_kind"] = str(stimulus_kind)
         payload["modality"] = self.modality
 
         clean_origin = str(origin).strip().lower() if origin is not None else ""

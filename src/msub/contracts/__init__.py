@@ -9,7 +9,7 @@ from msub.contracts.signals import (
 from msub.contracts.subsystem import (
     IdentityCalibrator,
     PreValveCalibrator,
-    StreamingConsciousness,
+    StreamingReasoning,
     Subsystem,
 )
 
@@ -22,6 +22,6 @@ __all__ = [
     "SignalEnvelope",
     "SignalKind",
     "StageItemSnapshot",
-    "StreamingConsciousness",
+    "StreamingReasoning",
     "Subsystem",
 ]

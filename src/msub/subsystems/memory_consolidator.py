@@ -51,7 +51,7 @@ class RawEpisodeItem:
     text: str
     urgency_u: float
     is_unclosed: bool
-    channel: str = ""
+    stimulus_kind: str = ""
     origin: str = ""
     channel_scope: str = ""
     platform: str = ""
@@ -115,9 +115,9 @@ def _primary_channel(items: Sequence[RawEpisodeItem]) -> str:
         if it.origin:
             return it.origin
     for it in items:
-        if it.channel and it.channel not in ("tool", "system"):
-            return it.channel
-    return items[0].channel if items else ""
+        if it.stimulus_kind and it.stimulus_kind not in ("tool", "system"):
+            return it.stimulus_kind
+    return items[0].stimulus_kind if items else ""
 
 
 def _build_entity_updates_from_items(items: Sequence[RawEpisodeItem]) -> list[EntityUpdate]:
@@ -214,7 +214,7 @@ class RuleConsolidator:
 
         tool_calls = [it for it in items if it.kind == SignalKind.VOLITION and it.tool]
         tool_returns = [
-            it for it in items if it.kind == SignalKind.SENSORY_ONSET and it.channel == "tool"
+            it for it in items if it.kind == SignalKind.SENSORY_ONSET and it.stimulus_kind == "tool"
         ]
         speech_volitions = [
             it for it in items if it.kind == SignalKind.VOLITION and not it.tool
@@ -222,7 +222,7 @@ class RuleConsolidator:
         external_sensory = [
             it
             for it in items
-            if it.kind == SignalKind.SENSORY_ONSET and it.channel not in ("tool",)
+            if it.kind == SignalKind.SENSORY_ONSET and it.stimulus_kind not in ("tool",)
         ]
         open_thoughts = [
             it
@@ -241,7 +241,7 @@ class RuleConsolidator:
             and (
                 it.urgency_u >= 0.72
                 or it.sender_role == "owner"
-                or it.channel in ("work", "system")
+                or it.stimulus_kind in ("work", "system")
             )
         ]
         substantive_speech = [
@@ -380,7 +380,7 @@ class LLMConsolidator:
             who = it.sender_name or it.sender_role or it.kind.value
             if it.sender_role == "owner" and it.sender_name:
                 who = f"{it.sender_name}(主人)"
-            ch = it.origin or it.channel or "local"
+            ch = it.origin or it.stimulus_kind or "local"
             extra = f" [tool={it.tool}]" if it.tool else ""
             if it.failed:
                 extra += " [failed]"

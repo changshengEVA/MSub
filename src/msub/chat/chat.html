@@ -255,7 +255,8 @@
     #input:focus {
       border-color: var(--active-bd);
     }
-    #env-panel {
+    #env-panel,
+    #clip-panel {
       flex: 0 0 auto;
       padding: 8px 12px;
       background: var(--bar);
@@ -264,6 +265,16 @@
       flex-direction: column;
       gap: 6px;
       font-size: 12px;
+    }
+    .clip-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+    #clip-status {
+      color: var(--muted);
+      font-size: 11px;
     }
     .env-list {
       display: flex;
@@ -318,6 +329,7 @@
     <div class="actions">
       <button id="btn-env" class="btn hidden" type="button"></button>
       <button id="btn-inner" class="btn" type="button">内心</button>
+      <button id="btn-clip" class="btn" type="button">截取</button>
       <button id="btn-lab" class="btn hidden" type="button">实验台</button>
       <button id="btn-theme" class="btn" type="button">☀</button>
       <button id="btn-reset" class="btn" type="button">清空</button>
@@ -332,6 +344,16 @@
       <button id="btn-env-clone" class="btn" type="button">克隆当前</button>
     </div>
     <div id="env-error" class="hidden"></div>
+  </section>
+
+  <section id="clip-panel" class="hidden">
+    <div class="clip-row">
+      <button class="env-chip clip-preset" type="button" data-ms="60000">近1分</button>
+      <button class="env-chip clip-preset" type="button" data-ms="300000">近5分</button>
+      <button class="env-chip clip-preset" type="button" data-ms="900000">近15分</button>
+      <button class="env-chip clip-preset" type="button" data-ms="0">整场</button>
+      <span id="clip-status"></span>
+    </div>
   </section>
 
   <main id="messages"></main>
@@ -361,6 +383,9 @@
       const btnEnvClone = document.getElementById("btn-env-clone");
       const envErrorEl = document.getElementById("env-error");
       const btnInner = document.getElementById("btn-inner");
+      const btnClip = document.getElementById("btn-clip");
+      const clipPanelEl = document.getElementById("clip-panel");
+      const clipStatusEl = document.getElementById("clip-status");
       const btnLab = document.getElementById("btn-lab");
       const btnTheme = document.getElementById("btn-theme");
       const btnReset = document.getElementById("btn-reset");
@@ -622,6 +647,32 @@
           scrollToBottom();
         }
       });
+
+      if (btnClip && clipPanelEl) {
+        btnClip.addEventListener("click", () => {
+          const hidden = clipPanelEl.classList.toggle("hidden");
+          btnClip.classList.toggle("active", !hidden);
+          if (!hidden && clipStatusEl) clipStatusEl.textContent = "";
+        });
+        document.querySelectorAll(".clip-preset").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const api = getApi();
+            if (!api || !api.capture_clip) return;
+            const ms = Number(btn.dataset.ms || 300000);
+            if (clipStatusEl) clipStatusEl.textContent = "截取中…";
+            try {
+              const res = await api.capture_clip(ms, true);
+              if (res && res.ok) {
+                if (clipStatusEl) clipStatusEl.textContent = `已截取: ${res.clip_id || ""}`;
+              } else {
+                if (clipStatusEl) clipStatusEl.textContent = (res && res.error) ? String(res.error) : "截取失败";
+              }
+            } catch (err) {
+              if (clipStatusEl) clipStatusEl.textContent = String(err);
+            }
+          });
+        });
+      }
 
       btnLab.addEventListener("click", () => {
         const api = getApi();

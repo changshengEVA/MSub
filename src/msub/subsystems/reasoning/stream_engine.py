@@ -1,4 +1,4 @@
-"""ConsciousnessSubsystem: IDLE/STREAMING state machine with inline interrupt splicing."""
+"""ReasoningSubsystem: IDLE/STREAMING state machine with inline interrupt splicing."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -8,25 +8,25 @@ from msub.contracts.clock import CancelHandle, RuntimeContext
 from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind
 from msub.core.dynamics import P_MIN
 from msub.subsystems.base import BaseSubsystem
-from msub.subsystems.consciousness.backends import ConsciousnessBackend
-from msub.subsystems.consciousness.clause_parser import Clause, ClauseParser
-from msub.subsystems.consciousness.context_pruner import ContextPruner
-from msub.subsystems.consciousness.working_memory import WorkingMemoryBuffer
+from msub.subsystems.reasoning.backends import ReasoningBackend
+from msub.subsystems.reasoning.clause_parser import Clause, ClauseParser
+from msub.subsystems.reasoning.context_pruner import ContextPruner
+from msub.subsystems.reasoning.working_memory import WorkingMemoryBuffer
 
 DEFAULT_VOLITION_GATE_TAU_R_MS = 1150.0
 DEFAULT_STARTUP_LATENCY_MS = 250
 
 
-class ConsciousnessSubsystem(BaseSubsystem):
-    """In-stage streaming autoregressive consciousness module."""
+class ReasoningSubsystem(BaseSubsystem):
+    """In-stage streaming autoregressive reasoning module."""
 
     def __init__(
         self,
-        backend: ConsciousnessBackend,
+        backend: ReasoningBackend,
         *,
         max_clauses_per_generation: int = 6,
         p_min: float = P_MIN,
-        name: str = "consciousness",
+        name: str = "reasoning",
         persona: str | None = None,
         available_channels: Mapping[str, str] | None = None,
         reality_state: Mapping[str, Any] | None = None,
@@ -395,10 +395,11 @@ class ConsciousnessSubsystem(BaseSubsystem):
         self._in_flight_open_env = None
 
         own_live = self._store.list_live(ctx.now_ms())
+        started_ms = ctx.now_ms()
         request = self._pruner.build(
             own_live,
             packet,
-            ctx.now_ms(),
+            started_ms,
             sleep=ctx.sleep,
             interrupted_prefix=interrupted_prefix,
             working_memory=self._working_memory,
@@ -407,9 +408,31 @@ class ConsciousnessSubsystem(BaseSubsystem):
         parser = ClauseParser()
         reply_to = reply_to_override or packet.focus.signal_id
 
+        self._record_trace(
+            "DIAG_LLM_CONTEXT",
+            started_ms,
+            {
+                "gen_id": gen_id,
+                "trigger_broadcast_id": int(packet.broadcast_id),
+                "focus_id": packet.focus.signal_id,
+                "focus_kind": packet.focus.kind.value,
+                "reply_to": reply_to,
+                "stage_ids": [item.signal_id for item in packet.stage],
+                "interrupted_prefix": interrupted_prefix,
+                "withdrawn_ids": [e.signal_id for e in (just_withdrawn or ())],
+                "messages": [
+                    {"role": str(m.get("role", "")), "content": str(m.get("content", ""))[:32000]}
+                    for m in request.messages
+                ],
+            },
+        )
+
         async def _run() -> None:
             emitted = 0
             got_generator_exit = False
+            first_chunk_ms: int | None = None
+            local_raw: list[str] = []
+            stream_error: str | None = None
             baton_env: SignalEnvelope | None = rebound_env
             agen = self._backend.stream(request)
             self._active_agen = agen
@@ -437,6 +460,9 @@ class ConsciousnessSubsystem(BaseSubsystem):
                         break
                     if not chunk:
                         continue
+                    if first_chunk_ms is None:
+                        first_chunk_ms = ctx.now_ms()
+                    local_raw.append(chunk)
                     self._raw_prefix += chunk
                     for clause in parser.feed(chunk):
                         if emitted >= self._max_clauses:
@@ -453,12 +479,32 @@ class ConsciousnessSubsystem(BaseSubsystem):
             except GeneratorExit:
                 got_generator_exit = True
                 raise
+            except Exception as exc:
+                stream_error = f"{type(exc).__name__}: {exc}"
+                raise
             finally:
                 if not got_generator_exit:
                     try:
                         await agen.aclose()
                     except Exception:
                         pass
+                ended_ms = ctx.now_ms()
+                self._record_trace(
+                    "DIAG_LLM_COMPLETE",
+                    ended_ms,
+                    {
+                        "gen_id": gen_id,
+                        "trigger_broadcast_id": int(packet.broadcast_id),
+                        "focus_id": packet.focus.signal_id,
+                        "started_ms": started_ms,
+                        "first_chunk_ms": first_chunk_ms,
+                        "ended_ms": ended_ms,
+                        "emitted_clauses": emitted,
+                        "interrupted": bool(self._active_gen_id != gen_id or got_generator_exit),
+                        "error": stream_error,
+                        "raw_output": "".join(local_raw)[:32000],
+                    },
+                )
                 if self._active_gen_id == gen_id:
                     self._active_agen = None
                     self._task_handle = None

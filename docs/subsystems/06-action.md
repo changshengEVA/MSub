@@ -4,7 +4,7 @@
 
 `ActionSubsystem` 是主体对外产生言行副作用与执行异步工具调用的唯一出口，执行严格的模态过滤：**只认领 `SignalKind.VOLITION` 广播**，忽略所有内部 `THOUGHT`（从而让“只思考不开口的合法沉默”成为默认能力）。根据 `payload["tool"]` 分流：
 - 无 `tool`（普通对外说话）：调用输出回调 `sink`，挂出 `（动作副本）正在说出：…`；
-- 有 `tool`（真实外部异步工具执行，如 `clock`、`gmail_recent` / `gmail_search` 等；记忆检索与巩固已回归 `MemorySubsystem` 内生机制）：不进入说话列表，挂出 `（动作副本）正在调用工具[tool]：…`，通过 `ctx.spawn` 异步执行已注册工具，完成后经 `tool_result_sink` 回流至 `SensorySubsystem`（`channel="tool"`）。
+- 有 `tool`（真实外部异步工具执行，如 `clock`、`gmail_recent` / `gmail_search` 等；记忆检索与巩固已回归 `MemorySubsystem` 内生机制）：不进入说话列表，挂出 `（动作副本）正在调用工具[tool]：…`，通过 `ctx.spawn` 异步执行已注册工具，完成后经 `tool_result_sink` 回流至 `SensorySubsystem`（`stimulus_kind="tool"`）。
 
 输出后立刻在舞台挂出高在场、极低张力的 `EFFERENCE_COPY` 动作副本，让当前现场知道“我刚刚正在做什么”。对应架构文档 [§4.4](../architecture/01-system-architecture.md#44-执行--动作子系统actionsubsystem)。
 
@@ -25,10 +25,10 @@
   - **在途语音动作副本生命周期接口**（供 `ShellGateway` 根据外设回执维护）：
     - `hold_speech_output(output_id, in_flight_tau_p_ms=30000.0)`：外设开始流式播放时延长/刷新 `EFFERENCE_COPY` 并标记 `in_flight=True`；
     - `complete_speech_output(output_id, interrupted=..., spoken_text=...)`：播完后恢复短时衰减（`6s`）并标记 `delivered=True`；若中途被插嘴打断则改写 `EFFERENCE_COPY` 文本为实际已说出前缀；
-    - `fail_speech_output(output_id, reason)`：目标通道离线、未指定通道或外设回报 `status="failed"` 时将副本标为 `failed=True` 并写明目标通道（`（动作副本）向[channel]外显发送受阻：…`），配合网关向文字感官回流 `channel="system"` 且保留真实失败 `origin`。
+    - `fail_speech_output(output_id, reason)`：目标通道离线、未指定通道或外设回报 `status="failed"` 时将副本标为 `failed=True` 并写明目标通道（`（动作副本）向[channel]外显发送受阻：…`），配合网关向文字感官回流 `stimulus_kind="system"` 且保留真实失败 `origin`。
     - `get_speech_copy_info(output_id)`：供网关只读查询在途副本绑定的 `channel` 与 `focus_id`。
   - `set_tool_result_sink(sink)`：注入异步工具结果回流回调 `sink(tool_name, result_text, meta)`。实验台中转入 `SensorySubsystem.ingest(..., channel="tool")`，与其他感官刺激平权参与舞台联想、线索触发与情景记忆巩固。
-  - `register_tool(name, handler)`：注册同步或异步工具函数 `handler(text, meta) -> Awaitable[str | None] | str | None`；实验台默认注册时钟工具 `"clock"`（见 [clock_tool.py](../../src/msub/adapters/clock_tool.py)）以及 Gmail 只读工具组 `"gmail_recent"` / `"gmail_search"` / `"gmail_read"` / `"gmail_thread"`（懒加载 OAuth 2.0 授权，详见 [gmail.py](../../src/msub/adapters/gmail.py)）。
+  - `register_tool(name, handler)`：注册同步或异步工具函数 `handler(text, meta) -> Awaitable[str | None] | str | None`；实验台默认注册时钟工具 `"clock"`（见 [clock_tool.py](../../src/msub/adapters/clock_tool.py)）、Gmail 工具组 `"gmail_recent"` / `"gmail_search"` / `"gmail_read"` / `"gmail_thread"` / `"gmail_draft"` / `"gmail_send"`（懒加载 OAuth 2.0 授权：只读工具保持 `gmail.readonly`，写草稿/发送按需升级 `gmail.compose`，且 `gmail_send` 受 `MSUB_GMAIL_ALLOW_SEND` 开关保护，详见 [gmail.py](../../src/msub/adapters/gmail.py)）、联网工具组 `"web_search"` / `"web_fetch"`（支持 Tavily / Brave / SearXNG 及零 Key DDG+Wikipedia 回退，含 SSRF 与重定向拦截，见 [web_tools.py](../../src/msub/adapters/web_tools.py)）、日程待办工具组 `"calendar_upcoming"` / `"calendar_add"` / `"calendar_done"`（默认每档位本地 `events.json` + `AGENDA.md`，可选 `MSUB_CALENDAR_BACKEND=gcal` 同步 Google Calendar v3，见 [calendar_tool.py](../../src/msub/adapters/calendar_tool.py)）以及免 Key 天气工具 `"weather"`（Open-Meteo 实时天气与降雨/骤降温预警，见 [weather_tool.py](../../src/msub/adapters/weather_tool.py)）。
 - **广播反应（`on_broadcast`）**：
   - `packet.focus.kind != SignalKind.VOLITION` → 直接返回；
   - `packet.focus.kind == SignalKind.VOLITION` 且有 `tool` → 立即记录到 `self.tool_calls`、调用 `sink(..., {**meta, "tool": tool_name})`、发射工具 `EFFERENCE_COPY`，并在 `ctx.spawn` 中异步执行对应 handler，异常捕获后仍经 `tool_result_sink` 回传可读错误信息；
@@ -54,8 +54,8 @@
 
 ## 6. 与其他子系统的交互
 
-- **接收**：仅认领来自 `ConsciousnessSubsystem` 的 `VOLITION`；
-- **引发**：`EFFERENCE_COPY` 在接下来的 `22.5 s` 内留在 `Stage` 快照中，一方面抬高 `Θ` 挡住说话后的微弱杂音，另一方面让下一轮意识流知道自己刚说过什么。
+- **接收**：仅认领来自 `ReasoningSubsystem` 的 `VOLITION`；
+- **引发**：`EFFERENCE_COPY` 在接下来的 `22.5 s` 内留在 `Stage` 快照中，一方面抬高 `Θ` 挡住说话后的微弱杂音，另一方面让下一轮推理流知道自己刚说过什么。
 
 ## 7. 可观测性
 

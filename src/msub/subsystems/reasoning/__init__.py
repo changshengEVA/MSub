@@ -1,18 +1,18 @@
-"""In-stage streaming consciousness subsystem package."""
-from msub.subsystems.consciousness.backends import (
-    ConsciousnessBackend,
+"""In-stage streaming reasoning subsystem package."""
+from msub.subsystems.reasoning.backends import (
+    ReasoningBackend,
     RecordingBackend,
     TemplateBackend,
 )
-from msub.subsystems.consciousness.clause_parser import Clause, ClauseParser
-from msub.subsystems.consciousness.context_pruner import (
+from msub.subsystems.reasoning.clause_parser import Clause, ClauseParser
+from msub.subsystems.reasoning.context_pruner import (
     SYSTEM_PROMPT,
     ContextPruner,
     GenerationRequest,
     build_system_prompt,
 )
-from msub.subsystems.consciousness.stream_engine import ConsciousnessSubsystem
-from msub.subsystems.consciousness.working_memory import (
+from msub.subsystems.reasoning.stream_engine import ReasoningSubsystem
+from msub.subsystems.reasoning.working_memory import (
     WorkingMemoryBuffer,
     WorkingMemoryItem,
     format_relative_age,
@@ -22,10 +22,10 @@ from msub.subsystems.consciousness.working_memory import (
 __all__ = [
     "Clause",
     "ClauseParser",
-    "ConsciousnessBackend",
-    "ConsciousnessSubsystem",
     "ContextPruner",
     "GenerationRequest",
+    "ReasoningBackend",
+    "ReasoningSubsystem",
     "RecordingBackend",
     "SYSTEM_PROMPT",
     "TemplateBackend",

@@ -148,8 +148,8 @@ esInstance.onmessage({
       event_type: "SIGNAL_EMITTED",
       timestamp_ms: t0,
       data: {
-        signal_id: "sensory:1",
-        source: "sensory",
+        signal_id: "sensory_text:1",
+        source: "sensory_text",
         kind: "sensory_onset",
         onset_ms: t0,
         p0: 0.9,
@@ -161,7 +161,7 @@ esInstance.onmessage({
         stage_onset_ms: t0,
         fired_count: 0,
         last_fired_ms: null,
-        payload: { text: "你好", channel: "dialog" },
+        payload: { text: "你好", stimulus_kind: "dialog" },
       },
     },
   }),
@@ -205,8 +205,8 @@ esInstance.onmessage({
       event_type: "SIGNAL_EMITTED",
       timestamp_ms: t0 + 2000,
       data: {
-        signal_id: "sensory:2",
-        source: "sensory",
+        signal_id: "sensory_text:2",
+        source: "sensory_text",
         kind: "sensory_onset",
         onset_ms: t0 + 2000,
         p0: 0.85,
@@ -218,7 +218,7 @@ esInstance.onmessage({
         stage_onset_ms: t0 + 2000,
         fired_count: 0,
         last_fired_ms: null,
-        payload: { text: "第二条消息", channel: "dialog" },
+        payload: { text: "第二条消息", stimulus_kind: "dialog" },
       },
     },
   }),
@@ -246,6 +246,64 @@ expandBtn.dispatch("click");
 assert.strictEqual(barWrap.classList.contains("hidden"), true, "bar-wrap must hide when expanded");
 expandBtn.dispatch("click");
 assert.strictEqual(barWrap.classList.contains("hidden"), false, "bar-wrap must restore when collapsed");
+
+// 3. Mirror baseline snapshot & DIAG_* handling checks
+const diagMirror = globalThis.MSubMirror.createMirror({ startMs: t0 });
+diagMirror.ingest({
+  seq: 1,
+  event_type: "SIGNAL_EMITTED",
+  timestamp_ms: t0,
+  data: {
+    signal_id: "drive:1",
+    source: "drive",
+    kind: "long_term_drive",
+    onset_ms: t0 - 60000,
+    p0: 0.8,
+    u0: 0.1,
+    tau_p_ms: 20000,
+    tau_r_ms: 3600000,
+    kappa: 0.45,
+    tau_kappa_ms: 86400000,
+    stage_onset_ms: null,
+    fired_count: 1,
+    last_fired_ms: t0 - 60000,
+    payload: { text: "基线长期倾向" },
+    _baseline_snapshot: true,
+  },
+});
+assert.strictEqual(diagMirror.logs.length, 0, "_baseline_snapshot must not pollute mind-scroll logs");
+assert.ok(diagMirror.getSignalById("drive:1"), "_baseline_snapshot signal must still exist for dynamics");
+assert.ok(diagMirror.calcKappa(diagMirror.getSignalById("drive:1"), t0) > 0.4, "baseline kappa must be evaluated from original onset_ms");
+
+diagMirror.ingest({
+  seq: 2,
+  event_type: "IGNITION_BROADCAST",
+  timestamp_ms: t0 + 1000,
+  data: { broadcast_id: 7, focus_id: "drive:1", focus_source: "drive", focus_kind: "long_term_drive", u: 0.4, theta: 0.12, stage_ids: ["drive:1"], focus_text: "基线长期倾向" },
+});
+diagMirror.ingest({
+  seq: 3,
+  event_type: "DIAG_LLM_CONTEXT",
+  timestamp_ms: t0 + 1000,
+  data: { gen_id: 99, trigger_broadcast_id: 7, messages: [{ role: "system", content: "sys" }] },
+});
+diagMirror.ingest({
+  seq: 4,
+  event_type: "DIAG_LLM_COMPLETE",
+  timestamp_ms: t0 + 1500,
+  data: { gen_id: 99, trigger_broadcast_id: 7, emitted_clauses: 1, raw_output: "<thought>ok</thought>" },
+});
+diagMirror.ingest({
+  seq: 5,
+  event_type: "DIAG_MEMORY_RETRIEVAL",
+  timestamp_ms: t0 + 1200,
+  data: { broadcast_id: 7, outcome: "no_eligible_hits", pool_size: 2, margin: 0.01, min_margin: 0.06, threshold: 0.4, top_candidates: [] },
+});
+assert.strictEqual(diagMirror.logs.length, 1, "DIAG_* events must not pollute mind-scroll logs");
+const diagBundle = diagMirror.diagnosticsForBroadcast(diagMirror.broadcasts[0]);
+assert.strictEqual(diagBundle.llmContexts.length, 1);
+assert.strictEqual(diagBundle.llmCompletes.length, 1);
+assert.strictEqual(diagBundle.memoryRetrievals.length, 1);
 
 console.log(
   `LAB UI SMOKE PASS (clock=${els.get("sim-clock").textContent}, badge=${els.get("tab-badge-logs").textContent}, theta=${els.get("theta-readout").textContent})`

@@ -229,27 +229,30 @@ class MemorySubsystem(BaseSubsystem):
         top1 = hits[0].score if hits else 0.0
         return EpisodicSearchOutcome(hits=hits, pool_size=len(hits), top1_score=top1, background_median=0.0, margin=top1)
 
-    def _is_eligible(self, hit: MemoryHit, focus_id: str, now_ms: int) -> bool:
+    def _explain_ineligible(self, hit: MemoryHit, focus_id: str, now_ms: int) -> str | None:
         if hit.score < self.threshold:
-            return False
+            return "below_threshold"
         if hit.meta.get("source_signal_id") == focus_id:
-            return False
+            return "same_source_signal"
         src_ids = hit.meta.get("source_signal_ids")
         if isinstance(src_ids, (list, tuple, set)) and focus_id in src_ids:
-            return False
+            return "same_source_signal"
         if not hit.meta.get("seeded", False) and not hit.meta.get("_preloaded", False):
             created_ms = hit.meta.get("created_ms")
             if isinstance(created_ms, (int, float)) and 0 <= (now_ms - created_ms) < self.recent_exclusion_ms:
-                return False
+                return "recent_exclusion"
         last_rec = self._last_recalled_ms.get(hit.entry_id)
         if last_rec is not None and 0 <= (now_ms - last_rec) < self.refractory_ms:
-            return False
+            return "refractory_cooldown"
         norm_txt = _normalize_text(hit.text)
         if norm_txt:
             last_txt = self._last_recalled_ms.get(f"text:{norm_txt}")
             if last_txt is not None and 0 <= (now_ms - last_txt) < self.refractory_ms:
-                return False
-        return True
+                return "refractory_cooldown"
+        return None
+
+    def _is_eligible(self, hit: MemoryHit, focus_id: str, now_ms: int) -> bool:
+        return self._explain_ineligible(hit, focus_id, now_ms) is None
 
     def _cancel_flush_timer(self) -> None:
         if self._flush_handle is not None:
@@ -370,6 +373,19 @@ class MemorySubsystem(BaseSubsystem):
             if result.entity_updates and saved_event_ids:
                 self._apply_entity_updates(result.entity_updates, saved_event_ids, end_ms)
 
+            self._record_trace(
+                "DIAG_MEMORY_CONSOLIDATED",
+                self.ctx.now_ms(),
+                {
+                    "event_count": len(result.events),
+                    "facts": [ev.fact for ev in result.events],
+                    "archive_id": arc_id,
+                    "is_near_dup": is_near_dup,
+                    "saved_ids": saved_event_ids,
+                    "entity_updates": len(result.entity_updates),
+                },
+            )
+
         self.ctx.spawn(_consolidate())
 
     def _record_raw_item(self, packet: BroadcastPacket, ctx: RuntimeContext) -> None:
@@ -377,8 +393,10 @@ class MemorySubsystem(BaseSubsystem):
         payload = focus.payload if isinstance(focus.payload, Mapping) else {}
         text = str(payload.get("text") or "").strip()
         tool_name = str(payload.get("tool") or "").strip().lower()
-        stim_ch = str(payload.get("channel") or "").strip().lower()
+        stim_kind = str(payload.get("stimulus_kind") or "").strip().lower()
         origin = str(payload.get("origin") or "").strip().lower()
+        if focus.kind != SignalKind.SENSORY_ONSET and not origin:
+            origin = str(payload.get("channel") or "").strip().lower()
 
         if focus.kind not in _RAW_BUFFER_KINDS:
             return
@@ -403,7 +421,7 @@ class MemorySubsystem(BaseSubsystem):
         # Natural boundary: external origin channel switch (tool/system/work stay inside current episode).
         is_external_switch = (
             focus.kind == SignalKind.SENSORY_ONSET
-            and stim_ch not in ("tool", "system", "work")
+            and stim_kind not in ("tool", "system", "work")
             and bool(origin)
         )
         if (
@@ -421,7 +439,7 @@ class MemorySubsystem(BaseSubsystem):
             text=text,
             urgency_u=float(packet.focus_urgency_u),
             is_unclosed=bool(focus.is_unclosed),
-            channel=stim_ch,
+            stimulus_kind=stim_kind,
             origin=origin,
             channel_scope=str(payload.get("channel_scope") or "").strip().lower(),
             platform=str(payload.get("platform") or "").strip().lower(),
@@ -577,7 +595,7 @@ class MemorySubsystem(BaseSubsystem):
         text = str(payload.get("text", "")).strip()
         tool_name = str(payload.get("tool") or "").strip().lower()
 
-        # 0. Validate whether consciousness adopted a recently emitted MEMORY_ECHO.
+        # 0. Validate whether reasoning adopted a recently emitted MEMORY_ECHO.
         self._check_prudent_reinforcement(packet, now)
 
         # 1. Feed raw episode buffer (MEMORY_ECHO & POLICY_SIGNAL are excluded; tool commands ARE included).
@@ -678,13 +696,51 @@ class MemorySubsystem(BaseSubsystem):
             # Mode 2 peak-sharpness Margin gate (replaces business-string blacklists).
             chosen: MemoryHit | None = None
             margin_ok = is_deep_recall or eff_pool < _MARGIN_POOL_MIN or eff_margin >= self.min_margin
+            all_ranked = sorted(merged.values(), key=lambda h: (-h.score, h.entry_id))
+            now_chk = ctx.now_ms()
+            top_candidates = [
+                {
+                    "entry_id": h.entry_id,
+                    "score": round(float(h.score), 4),
+                    "text": h.text[:140],
+                    "reject_reason": self._explain_ineligible(h, focus_id, now_chk),
+                }
+                for h in all_ranked[:5]
+            ]
             if margin_ok:
-                hits = sorted(merged.values(), key=lambda h: (-h.score, h.entry_id))
-                now_chk = ctx.now_ms()
-                for hit in hits:
+                for hit in all_ranked:
                     if self._is_eligible(hit, focus_id, now_chk):
                         chosen = hit
                         break
+
+            def _emit_mem_diag(
+                diag_now: int,
+                outcome: str,
+                *,
+                chosen_id: str | None = None,
+                emitted_signal_id: str | None = None,
+                u0_val: float | None = None,
+            ) -> None:
+                payload_diag: dict[str, Any] = {
+                    "broadcast_id": int(packet.broadcast_id),
+                    "focus_id": focus_id,
+                    "query": focus_query,
+                    "context_query": context_query,
+                    "mode": "deep_recall" if is_deep_recall else "pattern_completion",
+                    "pool_size": int(eff_pool),
+                    "margin": round(float(eff_margin), 4),
+                    "min_margin": round(float(self.min_margin), 4),
+                    "threshold": round(float(self.threshold), 4),
+                    "margin_passed": bool(margin_ok),
+                    "outcome": outcome,
+                    "chosen_id": chosen_id,
+                    "top_candidates": top_candidates,
+                }
+                if emitted_signal_id is not None:
+                    payload_diag["emitted_signal_id"] = emitted_signal_id
+                if u0_val is not None:
+                    payload_diag["u0"] = round(float(u0_val), 4)
+                self._record_trace("DIAG_MEMORY_RETRIEVAL", diag_now, payload_diag)
 
             # Mode 3 archival deep recall fallback with 2-hop graph context.
             chosen_archive: tuple[str, str, str, int] | None = None  # (rec_key, archive_id, body, created_ms)
@@ -709,6 +765,10 @@ class MemorySubsystem(BaseSubsystem):
                     break
 
             if chosen is None and chosen_archive is None:
+                _emit_mem_diag(
+                    ctx.now_ms(),
+                    "rejected_margin" if not margin_ok else "no_eligible_hits",
+                )
                 return
 
             elapsed = ctx.now_ms() - start_ms
@@ -718,6 +778,7 @@ class MemorySubsystem(BaseSubsystem):
             emit_now = ctx.now_ms()
             if chosen is not None:
                 if not self._is_eligible(chosen, focus_id, emit_now):
+                    _emit_mem_diag(emit_now, "recheck_ineligible", chosen_id=chosen.entry_id)
                     return
                 self._last_recalled_ms[chosen.entry_id] = emit_now
                 norm_chosen = _normalize_text(chosen.text)
@@ -753,6 +814,13 @@ class MemorySubsystem(BaseSubsystem):
                     tau_r_ms=1000.0,
                     kappa=0.0,
                 )
+                _emit_mem_diag(
+                    emit_now,
+                    "emitted_episodic",
+                    chosen_id=chosen.entry_id,
+                    emitted_signal_id=env.signal_id,
+                    u0_val=u0,
+                )
                 # Queue for prudent retrieval reinforcement (NO unconditional touch() here).
                 ent_ids = tuple(chosen.event.entities) if chosen.event is not None else ()
                 self._pending_reinforcements.append(
@@ -770,11 +838,13 @@ class MemorySubsystem(BaseSubsystem):
             rec_key, arc_id, body_text, arc_created_ms = chosen_archive
             last_rec = self._last_recalled_ms.get(rec_key)
             if last_rec is not None and 0 <= (emit_now - last_rec) < self.refractory_ms:
+                _emit_mem_diag(emit_now, "recheck_ineligible", chosen_id=arc_id)
                 return
             norm_body = _normalize_text(body_text)
             if norm_body:
                 last_txt = self._last_recalled_ms.get(f"text:{norm_body}")
                 if last_txt is not None and 0 <= (emit_now - last_txt) < self.refractory_ms:
+                    _emit_mem_diag(emit_now, "recheck_ineligible", chosen_id=arc_id)
                     return
             self._last_recalled_ms[rec_key] = emit_now
             if norm_body:
@@ -811,6 +881,13 @@ class MemorySubsystem(BaseSubsystem):
                 tau_p_ms=20_000.0,
                 tau_r_ms=1000.0,
                 kappa=0.0,
+            )
+            _emit_mem_diag(
+                emit_now,
+                "emitted_archive",
+                chosen_id=arc_id,
+                emitted_signal_id=env.signal_id,
+                u0_val=0.68,
             )
             if revived_id:
                 self._pending_reinforcements.append(

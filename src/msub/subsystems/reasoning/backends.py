@@ -1,4 +1,4 @@
-"""Pluggable consciousness generation backends (deterministic template & test recorders)."""
+"""Pluggable reasoning generation backends (deterministic template & test recorders)."""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
@@ -6,7 +6,7 @@ import re
 from typing import Protocol
 
 from msub.contracts.signals import SignalKind
-from msub.subsystems.consciousness.context_pruner import GenerationRequest
+from msub.subsystems.reasoning.context_pruner import GenerationRequest
 
 _LEADING_ECHO_RE = re.compile(r"^（(?:记忆回声|实体认知)(?:[^）]{0,40})）\s*")
 _LEADING_THOUGHT_RE = re.compile(r"^（默念）")
@@ -17,8 +17,8 @@ def _truncate(text: str, limit: int) -> str:
     return s if len(s) <= limit else s[:limit] + "…"
 
 
-class ConsciousnessBackend(Protocol):
-    """Streaming backend protocol consumed by ConsciousnessSubsystem."""
+class ReasoningBackend(Protocol):
+    """Streaming backend protocol consumed by ReasoningSubsystem."""
 
     def stream(self, request: GenerationRequest) -> AsyncIterator[str]: ...
 
@@ -26,7 +26,7 @@ class ConsciousnessBackend(Protocol):
 class TemplateBackend:
     """Deterministic placeholder backend (NO LLM call; emits simple tag templates)."""
 
-    def __init__(self, pace_ms: int = 600, own_source: str = "consciousness") -> None:
+    def __init__(self, pace_ms: int = 600, own_source: str = "reasoning") -> None:
         self._pace_ms = max(0, int(pace_ms))
         self._own_source = own_source
 
@@ -39,7 +39,7 @@ class TemplateBackend:
             is_question = ("？" in text) or ("?" in text)
             open_attr = ' open="1"' if is_question else ""
             yield f"<thought{open_attr}>（默念）注意到『{snippet}』</thought>"
-            if str(focus.payload.get("channel", "")) == "dialog":
+            if str(focus.payload.get("stimulus_kind", "")) == "dialog":
                 if self._pace_ms > 0:
                     await request.sleep(self._pace_ms)
                 origin = str(focus.payload.get("origin") or "").strip().lower()
@@ -57,7 +57,7 @@ class TemplateBackend:
                         for item in request.stage
                         if item.signal_id == reply_id
                         and item.kind == SignalKind.SENSORY_ONSET
-                        and str(item.payload.get("channel", "")) == "dialog"
+                        and str(item.payload.get("stimulus_kind", "")) == "dialog"
                     ),
                     None,
                 )

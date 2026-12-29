@@ -33,6 +33,7 @@ class _ShellClient:
     shell_id: str
     conn: WebSocketConnection
     channels: dict[str, str] = field(default_factory=dict)
+    sensors: dict[str, str] = field(default_factory=dict)
     channel_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
     self_identity: dict[str, Any] = field(default_factory=dict)
     modalities: tuple[str, ...] = ("text",)
@@ -54,6 +55,7 @@ class _ShellClient:
             "shell_id": self.shell_id,
             "channel": self.channel,
             "channels": dict(self.channels),
+            "sensors": dict(self.sensors),
             "channel_meta": {k: dict(v) for k, v in self.channel_meta.items()},
             "self_identity": dict(self.self_identity),
             "description": self.description,
@@ -73,7 +75,7 @@ class ShellGateway:
         self._output_routes: OrderedDict[str, tuple[str, str]] = OrderedDict()  # output_id -> (channel, focus_id)
         self._obstacle_signal_ids: set[str] = set()
         self._local_dialog_ids: set[str] = set()
-        self._focus_reply_map: dict[str, str] = {}  # consciousness signal_id -> reply_to focus_id
+        self._focus_reply_map: dict[str, str] = {}  # reasoning signal_id -> reply_to focus_id
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._unsub_action = self.session.subscribe_action_output(self._on_action_output)
         self._unsub_trace = self.session.subscribe_trace(self._on_trace)
@@ -99,11 +101,22 @@ class ShellGateway:
         return out
 
     @property
+    def online_sensors(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for cli in self._clients.values():
+            if not cli.registered or not cli.sensors:
+                continue
+            for sid, desc in cli.sensors.items():
+                if sid not in out or (not out[sid] and desc):
+                    out[sid] = desc
+        return dict(sorted(out.items()))
+
+    @property
     def reality_state(self) -> dict[str, Any]:
-        """Aggregated objective sensory modalities, channel topologies, and shell identities."""
+        """Aggregated objective sensory modalities, channel topologies, sensors, and shell identities."""
         registered = [
             cli for cli in self._clients.values()
-            if cli.registered and cli.channels
+            if cli.registered and (cli.channels or cli.sensors)
         ]
         if not registered:
             return {}
@@ -122,22 +135,27 @@ class ShellGateway:
                     channel_meta[ch] = dict(meta)
             if cli.self_identity:
                 identities.append(dict(cli.self_identity))
-        return {
+        state: dict[str, Any] = {
             "modalities": modalities,
             "channels": self.online_channels,
             "channel_meta": channel_meta,
             "identities": identities,
         }
+        sensors = self.online_sensors
+        if sensors:
+            state["sensors"] = sensors
+        return state
 
     def snapshot(self) -> dict[str, Any]:
         registered = [
             cli.public()
             for cli in self._clients.values()
-            if cli.registered and cli.channel is not None
+            if cli.registered and (cli.channel is not None or bool(cli.sensors))
         ]
         return {
             "count": len(registered),
             "channels": self.online_channels,
+            "sensors": self.online_sensors,
             "clients": registered,
             "in_flight_outputs": dict(self._in_flight_outputs),
             "reality_state": self.reality_state,
@@ -185,9 +203,9 @@ class ShellGateway:
             kind = str(data.get("kind") or "")
             payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
             if kind == "sensory_onset":
-                ch = str(payload.get("channel") or "")
+                stim_kind = str(payload.get("stimulus_kind") or "")
                 origin = str(payload.get("origin") or "").strip()
-                if ch == "dialog" and not origin and sid:
+                if stim_kind == "dialog" and not origin and sid:
                     self._remember_id(self._local_dialog_ids, sid)
             elif kind in ("thought", "volition") and sid:
                 reply_to = str(payload.get("reply_to") or "").strip()
@@ -303,23 +321,35 @@ class ShellGateway:
         # Loop guard: do not re-emit another delivery error when replying to a previous delivery error.
         if reply_to in self._obstacle_signal_ids:
             return
-        obs_env = self.session.sensory.ingest(
+        obs_env = self.session.text_sensory.ingest(
             f"（系统反馈）外显消息未送达：{reason}。",
-            channel="system",
+            stimulus_kind="system",
             extra_payload={"delivery_error": True, "failed_output_id": output_id},
         )
         self._remember_id(self._obstacle_signal_ids, obs_env.signal_id)
 
     def _register_client(self, cli: _ShellClient, msg: dict[str, Any]) -> dict[str, Any]:
+        new_sensors: dict[str, str] = {}
+        raw_sensors = msg.get("sensors")
+        if isinstance(raw_sensors, Mapping):
+            for k, v in raw_sensors.items():
+                sid = validate_channel_id(str(k or ""))
+                new_sensors[sid] = str(v or "").strip()
+
         new_channels: dict[str, str] = {}
         raw_channels = msg.get("channels")
-        if isinstance(raw_channels, Mapping) and raw_channels:
+        if isinstance(raw_channels, Mapping):
             for k, v in raw_channels.items():
                 cid = validate_channel_id(str(k or ""))
                 new_channels[cid] = str(v or "").strip()
-        else:
+        elif msg.get("channel") is not None and str(msg.get("channel") or "").strip():
             cid = validate_channel_id(str(msg.get("channel") or ""))
             new_channels[cid] = str(msg.get("description") or "").strip()
+        elif not new_sensors:
+            validate_channel_id("")
+
+        if not new_channels and not new_sensors:
+            raise ValueError("register requires at least one channel or sensor")
 
         req_shell_id = str(msg.get("shell_id") or "").strip()
         if req_shell_id and req_shell_id != cli.shell_id:
@@ -340,6 +370,7 @@ class ShellGateway:
             self._remove_from_channel_bucket(cli.shell_id, ch)
 
         cli.channels = new_channels
+        cli.sensors = new_sensors
         raw_ch_meta = msg.get("channel_meta")
         new_ch_meta: dict[str, dict[str, Any]] = {}
         if isinstance(raw_ch_meta, Mapping):
@@ -368,7 +399,12 @@ class ShellGateway:
                 bucket.append(cli.shell_id)
 
         self._sync_channels_to_session()
-        ch_summary = ", ".join(new_channels.keys())
+        summary_parts: list[str] = []
+        if new_channels:
+            summary_parts.append(", ".join(new_channels.keys()))
+        if new_sensors:
+            summary_parts.append("感知:" + ", ".join(new_sensors.keys()))
+        ch_summary = " | ".join(summary_parts)
         self.session.trace.record(
             "NOTE",
             self.session.clock.now_ms(),
@@ -380,9 +416,11 @@ class ShellGateway:
             "shell_id": cli.shell_id,
             "channel": cli.channel,
             "channels": dict(cli.channels),
+            "sensors": dict(cli.sensors),
             "session_id": self.session.state_snapshot().get("session_id"),
             "profile_name": self.session.state_snapshot().get("profile_name"),
             "online_channels": self.online_channels,
+            "online_sensors": self.online_sensors,
         }
 
     def _remove_from_channel_bucket(self, shell_id: str, channel: str) -> None:
@@ -405,16 +443,17 @@ class ShellGateway:
         cli.channels.clear()
 
     def _unregister_client(self, cli: _ShellClient) -> None:
-        was_registered = cli.registered and bool(cli.channels)
-        prev_channels = ", ".join(cli.channels.keys())
+        was_registered = cli.registered and bool(cli.channels or cli.sensors)
+        prev_names = ", ".join([*cli.channels.keys(), *cli.sensors.keys()])
         self._detach_from_channel(cli)
+        cli.sensors.clear()
         self._clients.pop(cli.shell_id, None)
         if was_registered:
             self._sync_channels_to_session()
             self.session.trace.record(
                 "NOTE",
                 self.session.clock.now_ms(),
-                {"message": f"外设壳已断开：{prev_channels}（shell={cli.shell_id}）"},
+                {"message": f"外设壳已断开：{prev_names}（shell={cli.shell_id}）"},
             )
             self._spawn(
                 self._broadcast_all({"type": "channels_updated", "online_channels": self.online_channels})
@@ -451,7 +490,7 @@ class ShellGateway:
             return _reply({"type": "ack", "ok": True, "interrupted_outputs": interrupted}), False
 
         if msg_type == "sensory":
-            raw_origin = msg.get("origin") or cli.channel
+            raw_origin = msg.get("origin") or cli.channel or next(iter(cli.sensors), None)
             if not raw_origin:
                 return _reply({"type": "ack", "ok": False, "error": "请先 register 或在消息中提供 origin"}), False
             try:
@@ -485,9 +524,9 @@ class ShellGateway:
             if modality == "text":
                 percept_id = str(msg.get("percept_id") or "").strip() or None
                 coalesce = bool(msg.get("coalesce", False))
-                env = self.session.sensory.ingest(
+                env = self.session.text_sensory.ingest(
                     text,
-                    channel=stim_kind,
+                    stimulus_kind=stim_kind,
                     origin=origin,
                     u0=u0,
                     p0=0.9 if p0 is None else p0,
@@ -500,7 +539,7 @@ class ShellGateway:
                 emotion_hint = str(msg.get("emotion_hint") or "").strip() or None
                 env = self.session.auditory_sensory.ingest(
                     text,
-                    channel=stim_kind,
+                    stimulus_kind=stim_kind,
                     origin=origin,
                     emotion_hint=emotion_hint,
                     u0=0.85 if u0 is None else u0,
@@ -511,7 +550,7 @@ class ShellGateway:
             elif modality == "vision":
                 env = self.session.visual_sensory.ingest(
                     text,
-                    channel=stim_kind if "stimulus_kind" in msg else "env",
+                    stimulus_kind=stim_kind if ("stimulus_kind" in msg or "channel" in msg) else "env",
                     origin=origin,
                     u0=0.72 if u0 is None else u0,
                     p0=0.88 if p0 is None else p0,
@@ -573,9 +612,9 @@ class ShellGateway:
                         if failed_ch
                         else f"（系统反馈）外显消息未送达：{reason}"
                     )
-                    obs_env = self.session.sensory.ingest(
+                    obs_env = self.session.text_sensory.ingest(
                         fb_text,
-                        channel="system",
+                        stimulus_kind="system",
                         origin=failed_ch or None,
                         extra_payload={
                             "delivery_error": True,

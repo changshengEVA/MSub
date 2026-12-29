@@ -2,7 +2,7 @@
 
 ## 1. 定位与职责
 
-在短时工作记忆（`WorkingMemoryBuffer`）、在途任务进度（`IntentionSubsystem`）与短期行为准则（`PolicySubsystem`）各司其职后，`MemorySubsystem` 回归纯粹的**长期回溯记忆**：由**结构化情景事件库**（`EpisodicEvent`）、严格分离的**实体知识图谱**（`EntityKnowledgeGraph`）、**事件边界建构式巩固器**（`Consolidator`）与**三态运转检索 + 审慎提取强化**组成，全链路经由全局广播总线 `BroadcastBus` 与意识流 `250 ms` 起笔潜伏期自然合流（严守 `INV-1 ~ INV-4`）。
+在短时工作记忆（`WorkingMemoryBuffer`）、在途任务进度（`IntentionSubsystem`）与短期行为准则（`PolicySubsystem`）各司其职后，`MemorySubsystem` 回归纯粹的**长期回溯记忆**：由**结构化情景事件库**（`EpisodicEvent`）、严格分离的**实体知识图谱**（`EntityKnowledgeGraph`）、**事件边界建构式巩固器**（`Consolidator`）与**三态运转检索 + 审慎提取强化**组成，全链路经由全局广播总线 `BroadcastBus` 与推理流 `250 ms` 起笔潜伏期自然合流（严守 `INV-1 ~ INV-4`）。
 
 > **存储铁律**：事件绝不存图谱；实体、别名、稳定属性与实体间稳定关系才存图谱，并以轻量 `evidence_ids` 指针回指情景 `event_id`。`on_broadcast` 绝不绕过巩固器直接写图谱。
 
@@ -31,13 +31,13 @@
 | `memory_echo` | 姿态 3：主动深回想 / 静夜 Drive 扩散 | `0.70` | `0.68` | `20 s` | `0.0` | `（记忆回声 · 约N天前）{fact}`（含 `deep_recall=True`） |
 
 - **工具调用边界**：`<volition tool="...">` 进入原料缓冲供客观巩固转述，现阶段工程妥协暂不对该指令本身触发检索。
-- **姿态 1（路线 B 消歧）**：微秒级只读查询 `EntityKnowledgeGraph`，命中高置信实体且距上次消歧超过 `entity_mention_cooldown_ms`（默认 `10 min`）且不在当前 `Stage` 时，以 `u0=0.78` 发射 `entity_cognition`，抢在意识流 `250 ms` 起笔潜伏期内自然合流。
+- **姿态 1（路线 B 消歧）**：微秒级只读查询 `EntityKnowledgeGraph`，命中高置信实体且距上次消歧超过 `entity_mention_cooldown_ms`（默认 `10 min`）且不在当前 `Stage` 时，以 `u0=0.78` 发射 `entity_cognition`，抢在推理流 `250 ms` 起笔潜伏期内自然合流。
 - **姿态 2（峰值区分度 Margin）**：激活实体轻量加权（`+0.08`）；活跃池条目数 `>= 4` 时强制要求 `score >= threshold` **且** `margin = top1_score - background_median >= min_margin`，低信息熵平顶查询无需黑名单自然落选；输出严格使用第三人称过去时态并附相对时间与通道。
 - **姿态 3（2-hop + Archive 深回想）**：焦点为未决 `<thought open="1">` 或 `LONG_TERM_DRIVE` 时放宽 Margin 约束，先做图谱 2-hop 扩散，再联动检索活跃情景库与 `ArchiveStore` FTS5，陈年旧事命中后复活写回活跃池。
 
 ## 4. 审慎提取强化与睡眠导出
 
-- **60 s 采纳验证**：情景 `MEMORY_ECHO` 发射时不立即调用 `touch()`，而是进入 `reinforcement_window_ms = 60 s` 待验证队列；仅当随后意识流 `THOUGHT` / 已释放 `VOLITION` 与其语义相关（`keyword_relevance >= 0.22` 或 `reply_to` 命中）时，才强化 `stability_ms *= 1.35`、`reinforce_count += 1` 并提升关联图谱边置信度。
+- **60 s 采纳验证**：情景 `MEMORY_ECHO` 发射时不立即调用 `touch()`，而是进入 `reinforcement_window_ms = 60 s` 待验证队列；仅当随后推理流 `THOUGHT` / 已释放 `VOLITION` 与其语义相关（`keyword_relevance >= 0.22` 或 `reply_to` 命中）时，才强化 `stability_ms *= 1.35`、`reinforce_count += 1` 并提升关联图谱边置信度。
 - **睡眠巩固导出接口**：`MemorySubsystem.export_sleep_candidates(now_ms, min_reinforce_count=2, min_graph_confidence=0.75)` 输出高价值情景事件与高置信图谱属性/关系，与 `PolicySubsystem.export_experiences()` 对齐同一离线睡眠数据面。
 
 ## 5. 代码索引

@@ -11,7 +11,7 @@
 1. [00 · 无意识容器与阀门](00-container.md)（运转中枢：`evaluate` 循环、原子点火、`t_cross` 求解、`IDLE_SLEEP`、trace diff 与 `Calibrator` 钩子）
 2. [01 · 感官子系统家族（文字 / 视觉 / 听觉）](01-sensory.md)（三个独立平权的外部刺激入口）
 3. [02 · 记忆子系统（MemorySubsystem v2）](02-memory.md)（结构化情景库、实体知识图谱、事件边界建构巩固、三态检索与审慎强化）
-4. [03 · 意识流子系统（ConsciousnessSubsystem）](03-consciousness.md)（起笔潜伏合流、流式状态机、中断续写、双层现实底座、私有短时工作记忆窗与 `<volition>` 刹车窗）
+4. [03 · 推理流子系统（ReasoningSubsystem）](03-reasoning.md)（嵌于意识舞台内的流式符号/概念推理与言语组织模块：起笔潜伏合流、流式状态机、中断续写、双层现实底座、私有短时工作记忆窗与 `<volition>` 刹车窗）
 5. [04 · 临时意图子系统（IntentionSubsystem）](04-intention.md)（分钟～小时级未竟任务、内生立项、进展伴随上台与线索点火）
 6. [05 · 长期倾向子系统（DriveSubsystem）](05-drive.md)（周～月级底色驱力与静夜自然唤醒）
 7. [06 · 动作子系统（ActionSubsystem）](06-action.md)（仅认领 `VOLITION`、两阶段刹车守卫、多通道外显、在途/受阻副本与工具执行）
@@ -27,7 +27,7 @@
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
 | `signal_id` | `str` | 唯一标识，由 `BaseSubsystem._next_id()` 生成，格式 `"{source}:{seq}"` |
-| `source` | `str` | 所属子系统名称（如 `"sensory"`、`"consciousness"`） |
+| `source` | `str` | 所属子系统名称（如 `"sensory_text"`、`"sensory_vision"`、`"sensory_audio"`、`"reasoning"`） |
 | `kind` | `SignalKind` | 信号模态：`sensory_onset` / `memory_echo` / `efference_copy` / `thought` / `volition` / `episodic_intention` / `long_term_drive` / `policy_signal` / `custom` |
 | `onset_ms` | `int` | 当前活跃起点（单调毫秒）；推进刷新或线索重武装时会更新 |
 | `p0` | `float` | 初始在场痕迹强度 `[0, 1]` |
@@ -41,7 +41,7 @@
 | `fired_count` | `int` | 已被容器广播放电的次数 |
 | `last_fired_ms` | `int \| None` | 最近一次广播放电时刻（ms） |
 
-广播冻结快照 `StageItemSnapshot` 亦只读暴露 `fired_count: int = 1`，反映该信号截至本次广播（含本次点火）的累计放电次数，供 `ActionSubsystem`、`PolicySubsystem` 与 `ConsciousnessSubsystem` 协同判定 `<volition>` 的预备态（`1`）与释放态（`>= 2`）。
+广播冻结快照 `StageItemSnapshot` 亦只读暴露 `fired_count: int = 1`，反映该信号截至本次广播（含本次点火）的累计放电次数，供 `ActionSubsystem`、`PolicySubsystem` 与 `ReasoningSubsystem` 协同判定 `<volition>` 的预备态（`1`）与释放态（`>= 2`）。
 
 ---
 

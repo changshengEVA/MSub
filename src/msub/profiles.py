@@ -24,7 +24,11 @@ BRAIN_LOCK_FILENAME = ".brain.lock"
 BRAIN_INFO_FILENAME = ".brain.json"
 MAX_PERSONA_CHARS = 8000
 
-PROFILE_DOTENV_TEMPLATE = """# MSub 档位专属配置（仅对当前档位生效；非空项会覆盖项目根目录 .env，留空则自动继承根目录 .env）
+PROFILE_DOTENV_TEMPLATE = """# MSub 档位专属配置（仅对当前档位生效；非空项会覆盖项目根目录 .env，留空则自动继承根目录 .env 或默认行为）
+
+# --- 网络代理（Gmail、联网搜索、网页抓取、日历、天气共用；已开 TUN 全局模式可留空）---
+# 例：http://127.0.0.1:7890
+MSUB_HTTP_PROXY=
 
 # --- QQ 外设壳配置（OneBot v11 / NapCatQQ 正向 WebSocket）---
 # NapCatQQ WebSocket 服务器地址（留空默认 ws://127.0.0.1:3001）
@@ -38,10 +42,66 @@ MSUB_QQ_ALLOWED_USERS=
 # 可选：允许旁听与发言的 QQ 群号（多个用英文逗号分隔，不填则不响应群聊）
 MSUB_QQ_ALLOWED_GROUPS=
 
-# --- 可选：仅在当前档位覆盖模型或接口（留空继承根目录 .env）---
+# --- Gmail 邮件实时感知与执行配置 ---
+# 可选：覆盖 OAuth client_secret.json 路径（留空默认使用 data/envs/<档名>/gmail/ 或共享 data/gmail/）
+MSUB_GMAIL_CREDENTIALS=
+# 可选：单独覆盖 Gmail 代理（留空自动继承上方 MSUB_HTTP_PROXY）
+MSUB_GMAIL_PROXY=
+# 是否允许直接对外发邮件 gmail_send（1=允许，留空默认 0=仅创建草稿待确认）
+MSUB_GMAIL_ALLOW_SEND=
+# 重要发件人白名单（邮箱或 @域名，多个用英文逗号分隔；来信提权为 u0=0.80 及时提醒）
+MSUB_MAIL_VIP_SENDERS=
+# 基础轮询间隔秒数（留空默认 25，闲时自适应退避）
+MSUB_MAIL_POLL_INTERVAL=
+# 闲时最大轮询间隔秒数（留空默认 120）
+MSUB_MAIL_MAX_POLL_INTERVAL=
+# 是否过滤促销/群发订阅邮件（留空默认 1=过滤，0=不过滤）
+MSUB_MAIL_IGNORE_PROMOTIONS=
+# 冷启动是否发送 1 条未读态势摘要（留空默认 1=发送，0=关闭）
+MSUB_MAIL_STARTUP_SUMMARY=
+# 单批直接逐条入脑的邮件上限（留空默认 3，超出折叠为 1 条汇总）
+MSUB_MAIL_MAX_BURST=
+# 每分钟入脑邮件脉冲上限（留空默认 3）
+MSUB_MAIL_MAX_PULSES_PER_MIN=
+
+# --- 联网搜索与网页正文精读配置（留空自动使用零 Key DuckDuckGo / Wikipedia 兜底）---
+# 搜索后端：auto / tavily / brave / searxng / ddg（留空默认 auto）
+MSUB_WEB_SEARCH_PROVIDER=
+# Tavily 搜索 API Key（推荐，tavily.com 免费额度）
+MSUB_TAVILY_API_KEY=
+# Brave Search API Key
+MSUB_BRAVE_API_KEY=
+# 自建 SearXNG 实例地址（例：http://127.0.0.1:8080）
+MSUB_SEARXNG_URL=
+# 可选：单独覆盖联网工具代理（留空自动继承上方 MSUB_HTTP_PROXY）
+MSUB_WEB_PROXY=
+# 单次搜索返回条数上限（留空默认 6）
+MSUB_WEB_MAX_RESULTS=
+# 网页精读正文截断字数上限（留空默认 4000）
+MSUB_WEB_MAX_FETCH_CHARS=
+
+# --- 日程日历与待办配置 ---
+# 后端：local（默认本地 events.json + AGENDA.md）或 gcal（同步 Google Calendar v3）
+MSUB_CALENDAR_BACKEND=
+# Google Calendar 日历 ID（仅 gcal 模式生效，留空默认 primary）
+MSUB_GCAL_CALENDAR_ID=
+# calendar_upcoming 默认查询天数（留空默认 7）
+MSUB_CALENDAR_DEFAULT_DAYS=
+
+# --- 实时天气与生活时空配置（直连免 Key Open-Meteo）---
+# 默认所在城市（例：成都、北京；留空时调用需显式传城市名）
+MSUB_WEATHER_DEFAULT_CITY=
+
+# --- 可选：仅在当前档位覆盖底层模型接口（留空继承根目录 .env）---
 # MSUB_LLM_BASE_URL=
 # MSUB_LLM_MODEL=
 # MSUB_LLM_API_KEY=
+# MSUB_VLM_BASE_URL=
+# MSUB_VLM_MODEL=
+# MSUB_VLM_API_KEY=
+# MSUB_EMBED_BASE_URL=
+# MSUB_EMBED_MODEL=
+# MSUB_EMBED_API_KEY=
 """
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,47}$")

@@ -133,6 +133,9 @@
           <button id="btn-live-top" class="hidden obs-btn obs-btn-primary">
             回到实时
           </button>
+          <button id="btn-exit-offline" class="hidden obs-btn obs-btn-primary">
+            返回实时内核
+          </button>
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -155,6 +158,9 @@
           </button>
           <button id="btn-open-editor-header" class="obs-btn cinema-hide">
             ✎ 轨道
+          </button>
+          <button id="btn-history-toggle" type="button" class="obs-btn cinema-hide" title="加载历史会话或本地切片回放">
+            📂 历史
           </button>
           <button id="btn-params-toggle" class="obs-btn cinema-hide">
             参数 ▾
@@ -203,10 +209,25 @@
         </div>
       </div>
 
+      <!-- 折叠历史会话与切片离线回放栏 -->
+      <div id="history-panel" class="hidden border-t border-[var(--border)] pt-2 text-xs">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-[var(--muted-foreground)] whitespace-nowrap">离线回放源：</span>
+          <select id="select-history-source" class="min-w-[260px] max-w-[460px] px-2 py-1 rounded-md border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] text-xs"></select>
+          <button id="btn-refresh-history" type="button" class="obs-btn">刷新列表</button>
+          <button id="btn-load-history" type="button" class="obs-btn obs-btn-primary">加载回放</button>
+          <label class="obs-btn cursor-pointer" title="从电脑导入任意 session.jsonl 或 clip.jsonl 离线回放">
+            导入本地 .jsonl
+            <input id="input-import-jsonl" type="file" accept=".jsonl,.ndjson" class="hidden" />
+          </label>
+          <span class="text-[var(--muted-foreground)]">提示：在底部时间轴用「[ 起点 / 终点 ]」标记后点「📸 截取诊断」。</span>
+        </div>
+      </div>
+
       <!-- 折叠帮助与后端信息栏 -->
       <div id="help-panel" class="hidden border-t border-[var(--border)] pt-1.5 text-xs text-[var(--muted-foreground)]">
         <p id="disclaimer-line">
-          动力学由 Python 内核实时计算并经 trace 镜像回放（误差 ≤ 2.22e-16）；意识流后端：<strong id="lbl-backend" class="text-[var(--foreground)]">加载中…</strong>；记忆后端：<strong id="lbl-memory" class="text-[var(--foreground)]">加载中…</strong>。快捷键：<code class="text-[var(--code-foreground)]">←/→</code> 上/下一广播 · <code class="text-[var(--code-foreground)]">空格</code> 播放/暂停 · <code class="text-[var(--code-foreground)]">L</code> 回到实时 · <code class="text-[var(--code-foreground)]">C</code> 纯净录屏模式
+          动力学由 Python 内核实时计算并经 trace 镜像回放（误差 ≤ 2.22e-16）；推理流后端：<strong id="lbl-backend" class="text-[var(--foreground)]">加载中…</strong>；记忆后端：<strong id="lbl-memory" class="text-[var(--foreground)]">加载中…</strong>。快捷键：<code class="text-[var(--code-foreground)]">←/→</code> 上/下一广播 · <code class="text-[var(--code-foreground)]">空格</code> 播放/暂停 · <code class="text-[var(--code-foreground)]">L</code> 回到实时 · <code class="text-[var(--code-foreground)]">C</code> 纯净录屏模式
         </p>
       </div>
     </header>
@@ -214,10 +235,10 @@
     <!-- 主体：左极坐标舞台 + 右信息栏（柱状图 + 标签页小窗） -->
     <main id="lab-main" class="grid grid-cols-1 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-3 items-stretch min-w-0">
 
-      <!-- 左侧：2D 极坐标无意识舞台 Canvas -->
+      <!-- 左侧：2D 极坐标意识舞台 Canvas -->
       <section id="stage-card" class="obs-panel overflow-hidden min-w-0 min-h-0 flex flex-col">
         <div class="obs-panel-head flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs shrink-0">
-          <span class="font-semibold text-[var(--foreground)]">极坐标认知舞台 · 中心点火核与广播波纹</span>
+          <span class="font-semibold text-[var(--foreground)]">极坐标意识舞台 · 中心点火核与广播波纹</span>
           <span id="stage-subtitle" class="font-mono text-[var(--muted-foreground)] tabular-nums">在场 0 · 外圈 U=0 → 中心 U=1</span>
         </div>
         <div id="stage-wrap" class="relative w-full overflow-hidden">
@@ -435,6 +456,26 @@
           </button>
           <button id="tl-go-live" class="obs-btn obs-btn-primary">
             回到实时
+          </button>
+          <span class="h-4 w-px bg-[var(--border)] mx-0.5"></span>
+          <button id="tl-mark-in" type="button" class="obs-btn" title="将当前时间指针设为截取起点">
+            [ 起点
+          </button>
+          <button id="tl-mark-out" type="button" class="obs-btn" title="将当前时间指针设为截取终点">
+            终点 ]
+          </button>
+          <span id="tl-range-label" class="hidden font-mono text-xs text-[var(--primary)] tabular-nums"></span>
+          <button id="tl-clear-range" type="button" class="hidden obs-btn" title="清除标记区间">
+            ✕
+          </button>
+          <button id="tl-capture-clip" type="button" class="obs-btn obs-btn-primary" title="截取当前区间（或当前视图窗口）生成数据图像与白盒因果报告">
+            📸 截取诊断
+          </button>
+          <button id="tl-export-png" type="button" class="obs-btn" title="将当前舞台、柱状图与时间轴合成为高清 PNG 图像">
+            🖼 导出PNG
+          </button>
+          <button id="tl-slice-track" type="button" class="obs-btn" title="将所选时间段内的外部输入提取为可复现实验轨道">
+            ⇄ 转轨道
           </button>
         </div>
         <div class="flex flex-wrap items-center gap-2">

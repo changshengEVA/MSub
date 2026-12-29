@@ -8,7 +8,7 @@ from typing import Any
 
 from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind, StageItemSnapshot
 from msub.core.dynamics import P_MIN
-from msub.subsystems.consciousness.working_memory import WorkingMemoryBuffer
+from msub.subsystems.reasoning.working_memory import WorkingMemoryBuffer
 
 _KIND_LABELS: dict[SignalKind, str] = {
     SignalKind.SENSORY_ONSET: "感官余音",
@@ -23,7 +23,7 @@ _KIND_LABELS: dict[SignalKind, str] = {
 }
 
 SYSTEM_PROMPT = (
-    "你是位于舞台内部的意识流模块（不是顶层调度器）。"
+    "你是位于意识舞台内部的推理流模块（不是顶层调度器，也不是意识本身）。"
     "请仅使用 <thought>...</thought> 和 <volition>...</volition> 标签输出简短念头："
     "\n- <thought> 表示内部默念，不会触发外部动作；每次 <thought> 尽量简短聚焦（1～2 句、只推进一小步思考），"
     "不必把整段推理憋在一个超长标签里，便于内部联想与行为准则随时介入；"
@@ -33,6 +33,14 @@ SYSTEM_PROMPT = (
     "\n- <volition tool=\"gmail_search\">关键词或 Gmail 查询语法</volition> 搜索最多20封邮件摘要；"
     "\n- <volition tool=\"gmail_read\">邮件id或关键词</volition> 查看具体某封邮件全文与附件信息；"
     "\n- <volition tool=\"gmail_thread\">id或关键词</volition> 查看同一邮件串往来上下文；"
+    "\n- <volition tool=\"gmail_draft\">reply_to: 邮件id\n回复正文（或 to: 邮箱\nsubject: 主题\n\n正文）</volition> 创建邮件或回信草稿存入草稿箱（写信/回信默认优先存草稿并告知主人确认）；"
+    "\n- <volition tool=\"gmail_send\">draft_id: 草稿id（或 to/subject/正文）</volition> 直接发送邮件（仅在已开启发送权限且主人明确要求直接发出时使用）；"
+    "\n- <volition tool=\"web_search\">搜索关键词</volition> 联网搜索实时信息、新闻或未知资料摘要；"
+    "\n- <volition tool=\"web_fetch\">https://网页链接</volition> 抓取并精读指定网页正文纯文本；"
+    "\n- <volition tool=\"calendar_upcoming\">today / tomorrow / 7d / todos 或关键词</volition> 查看近期日程安排与待办事项；"
+    "\n- <volition tool=\"calendar_add\">时间 | 事项 | 地点（如 \"明天 15:00 | 项目评审 | A座\" 或 \"todo | 提交周报\"）</volition> 新增日程或待办；"
+    "\n- <volition tool=\"calendar_done\">cal:编号 或事项关键词</volition> 将已完成或取消的日程/待办标记结项；"
+    "\n- <volition tool=\"weather\">城市名（如 \"成都\"）</volition> 查询实时天气、未来温差与降雨/骤降温预警；"
     "\n- 发出带 tool 属性的 <volition tool=\"...\"> 后请结束本轮输出，等工具返回广播上台后再据实回应；"
     "\n- 只输出 <thought> 而不输出 <volition>（保持沉默）是完全合法的；"
     "\n- 若提出尚未解决的问题、悬念，或正在努力回想某件过往细节，可加属性 open=\"1\"（如 <thought open=\"1\">具体疑问或回想线索</thought>），"
@@ -90,6 +98,19 @@ def _format_reality_base(
             lines.append(f"- 感官模态边界：当前已挂载{mounted}感官。")
     elif norm_channels:
         lines.append("- 感官模态边界：仅以各在线外壳实际输入的模态为准，勿假装感知未提供的内容。")
+
+    raw_sensors = rs.get("sensors")
+    if isinstance(raw_sensors, Mapping) and raw_sensors:
+        sensor_items: list[str] = []
+        for sid, desc in sorted(raw_sensors.items()):
+            clean_sid = str(sid or "").strip()
+            clean_desc = str(desc or "").strip()
+            if clean_sid:
+                sensor_items.append(f"{clean_sid}（{clean_desc}）" if clean_desc else clean_sid)
+        if sensor_items:
+            lines.append(
+                f"- 在线环境感知源：{'、'.join(sensor_items)}（仅单向输入环境/事件感知，非外显说话通道）"
+            )
 
     identities = rs.get("identities")
     if isinstance(identities, (list, tuple)):
@@ -165,7 +186,7 @@ def build_system_prompt(
 
 @dataclass(frozen=True)
 class GenerationRequest:
-    """Immutable prompt package passed to a ConsciousnessBackend."""
+    """Immutable prompt package passed to a ReasoningBackend."""
 
     messages: list[dict[str, str]]
     focus: StageItemSnapshot
@@ -209,6 +230,8 @@ def _stage_item_label(item: StageItemSnapshot) -> str:
             ch_str = f"QQ群({origin})" if platform == "qq" else f"群聊({origin})"
         elif channel_scope == "private" and origin:
             ch_str = f"私聊({origin})"
+        elif channel_scope == "mail" or platform == "gmail":
+            ch_str = f"邮箱({origin})" if origin else "邮箱"
         else:
             ch_str = origin
         parts = [base]
@@ -218,6 +241,10 @@ def _stage_item_label(item: StageItemSnapshot) -> str:
             speaker_str = f"{sender_name}(主人)" if sender_name else "主人"
         elif sender_role == "member":
             speaker_str = f"{sender_name}(群成员)" if sender_name else "群成员"
+        elif sender_role == "external_mail":
+            speaker_str = f"{sender_name}(外部来信)" if sender_name else "外部来信"
+        elif sender_role == "vip_mail":
+            speaker_str = f"{sender_name}(重要联系人来信)" if sender_name else "重要联系人来信"
         else:
             speaker_str = sender_name
         if speaker_str:
@@ -244,7 +271,7 @@ class ContextPruner:
     def __init__(
         self,
         p_min: float = P_MIN,
-        own_source: str = "consciousness",
+        own_source: str = "reasoning",
         *,
         persona: str | None = None,
         available_channels: Mapping[str, str] | None = None,

@@ -218,7 +218,7 @@ def test_chat_html_minimal_personal_constraints() -> None:
     assert "e.isComposing" in html
     assert 'placeholder=""' in html
     assert '<main id="messages"></main>' in html
-    for banned in ("欢迎使用", "去中心化", "无意识", "连续意识流"):
+    for banned in ("欢迎使用", "去中心化", "无意识", "连续意识流", "连续推理流"):
         assert banned not in html
 
 
@@ -388,7 +388,7 @@ def test_chat_auto_attaches_to_running_serve_and_routes_across_multiple_shells(t
                 env_random=False,
                 seed_default_drive=False,
             )
-            session.consciousness._backend = _CrossChannelBackend()
+            session.reasoning._backend = _CrossChannelBackend()
             server = LabServer(session, host="127.0.0.1", port=0, profile_manager=pm)
             await server.start()
             srv_box["server"] = server

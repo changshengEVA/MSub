@@ -1,4 +1,4 @@
-"""Local configuration loader for optional LLM, Embedding, and Gmail endpoints."""
+"""Local configuration loader for optional LLM, VLM, Embedding, and Gmail endpoints."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -189,6 +189,25 @@ def _split_id_list(raw: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _parse_bool(raw: str, default: bool) -> bool:
+    val = str(raw or "").strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _resolve_http_proxy(values: Mapping[str, str], specific_suffix: str) -> str | None:
+    return (
+        _cfg_val(values, specific_suffix)
+        or _cfg_val(values, "WEB_PROXY")
+        or _cfg_val(values, "HTTP_PROXY")
+        or _cfg_val(values, "GMAIL_PROXY")
+        or None
+    )
+
+
 def load_env_values(
     path: str | Path = ".env",
     *,
@@ -248,10 +267,181 @@ class QQShellConfig:
 
 
 @dataclass(frozen=True)
+class MailShellConfig:
+    """Gmail real-time perceptual shell and outbound send-gate configuration."""
+
+    poll_interval_s: float = 25.0
+    idle_max_interval_s: float = 120.0
+    sensor_id: str = "mail_gmail"
+    gateway_url: str = "ws://127.0.0.1:8765/ws/shell"
+    vip_senders: tuple[str, ...] = ()
+    ignore_promotions: bool = True
+    startup_summary: bool = True
+    max_individual_burst: int = 3
+    max_pulses_per_min: int = 3
+    allow_send: bool = False
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, str]) -> MailShellConfig:
+        raw_poll = _cfg_val(values, "MAIL_POLL_INTERVAL")
+        try:
+            poll_s = float(raw_poll) if raw_poll else 25.0
+        except ValueError:
+            poll_s = 25.0
+        poll_s = max(5.0, min(3600.0, poll_s))
+
+        raw_max_poll = _cfg_val(values, "MAIL_MAX_POLL_INTERVAL")
+        try:
+            idle_max_s = float(raw_max_poll) if raw_max_poll else max(120.0, poll_s)
+        except ValueError:
+            idle_max_s = max(120.0, poll_s)
+        idle_max_s = max(poll_s, min(3600.0, idle_max_s))
+
+        sensor_id = _cfg_val(values, "MAIL_SENSOR_ID").lower() or "mail_gmail"
+        gw_url = _cfg_val(values, "MAIL_GATEWAY_URL") or "ws://127.0.0.1:8765/ws/shell"
+        vip_senders = tuple(s.lower() for s in _split_id_list(_cfg_val(values, "MAIL_VIP_SENDERS")))
+        ignore_promotions = _parse_bool(_cfg_val(values, "MAIL_IGNORE_PROMOTIONS"), True)
+        startup_summary = _parse_bool(_cfg_val(values, "MAIL_STARTUP_SUMMARY"), True)
+
+        raw_burst = _cfg_val(values, "MAIL_MAX_BURST")
+        try:
+            max_burst = int(raw_burst) if raw_burst else 3
+        except ValueError:
+            max_burst = 3
+        max_burst = max(1, min(10, max_burst))
+
+        raw_ppm = _cfg_val(values, "MAIL_MAX_PULSES_PER_MIN")
+        try:
+            max_ppm = int(raw_ppm) if raw_ppm else 3
+        except ValueError:
+            max_ppm = 3
+        max_ppm = max(1, min(30, max_ppm))
+
+        raw_allow_send = _cfg_val(values, "GMAIL_ALLOW_SEND") or _cfg_val(values, "MAIL_ALLOW_SEND")
+        allow_send = _parse_bool(raw_allow_send, False)
+
+        return cls(
+            poll_interval_s=poll_s,
+            idle_max_interval_s=idle_max_s,
+            sensor_id=sensor_id,
+            gateway_url=gw_url,
+            vip_senders=vip_senders,
+            ignore_promotions=ignore_promotions,
+            startup_summary=startup_summary,
+            max_individual_burst=max_burst,
+            max_pulses_per_min=max_ppm,
+            allow_send=allow_send,
+        )
+
+
+@dataclass(frozen=True)
+class WebToolsConfig:
+    """Web search and safe HTML fetch tool configuration."""
+
+    provider: str = "auto"
+    tavily_api_key: str = field(default="", repr=False)
+    brave_api_key: str = field(default="", repr=False)
+    searxng_url: str = ""
+    proxy_url: str | None = None
+    timeout: float = 20.0
+    max_results: int = 6
+    max_fetch_chars: int = 4000
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, str]) -> WebToolsConfig:
+        raw_provider = _cfg_val(values, "WEB_SEARCH_PROVIDER").lower() or "auto"
+        provider = raw_provider if raw_provider in ("auto", "tavily", "brave", "searxng", "ddg") else "auto"
+
+        raw_timeout = _cfg_val(values, "WEB_TIMEOUT")
+        try:
+            timeout = float(raw_timeout) if raw_timeout else 20.0
+        except ValueError:
+            timeout = 20.0
+        timeout = max(2.0, min(120.0, timeout))
+
+        raw_max_res = _cfg_val(values, "WEB_MAX_RESULTS")
+        try:
+            max_results = int(raw_max_res) if raw_max_res else 6
+        except ValueError:
+            max_results = 6
+        max_results = max(1, min(15, max_results))
+
+        raw_fetch_chars = _cfg_val(values, "WEB_MAX_FETCH_CHARS")
+        try:
+            max_fetch_chars = int(raw_fetch_chars) if raw_fetch_chars else 4000
+        except ValueError:
+            max_fetch_chars = 4000
+        max_fetch_chars = max(500, min(20000, max_fetch_chars))
+
+        return cls(
+            provider=provider,
+            tavily_api_key=_cfg_val(values, "TAVILY_API_KEY"),
+            brave_api_key=_cfg_val(values, "BRAVE_API_KEY"),
+            searxng_url=_cfg_val(values, "SEARXNG_URL").rstrip("/"),
+            proxy_url=_resolve_http_proxy(values, "WEB_PROXY"),
+            timeout=timeout,
+            max_results=max_results,
+            max_fetch_chars=max_fetch_chars,
+        )
+
+
+@dataclass(frozen=True)
+class CalendarConfig:
+    """Local AGENDA/JSON calendar and optional Google Calendar backend settings."""
+
+    backend: str = "local"
+    gcal_calendar_id: str = "primary"
+    proxy_url: str | None = None
+    default_days: int = 7
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, str]) -> CalendarConfig:
+        raw_backend = _cfg_val(values, "CALENDAR_BACKEND").lower() or "local"
+        backend = raw_backend if raw_backend in ("local", "gcal") else "local"
+        cal_id = _cfg_val(values, "GCAL_CALENDAR_ID") or "primary"
+        raw_days = _cfg_val(values, "CALENDAR_DEFAULT_DAYS")
+        try:
+            default_days = int(raw_days) if raw_days else 7
+        except ValueError:
+            default_days = 7
+        default_days = max(1, min(90, default_days))
+        return cls(
+            backend=backend,
+            gcal_calendar_id=cal_id,
+            proxy_url=_resolve_http_proxy(values, "CALENDAR_PROXY"),
+            default_days=default_days,
+        )
+
+
+@dataclass(frozen=True)
+class WeatherConfig:
+    """Key-less Open-Meteo weather query settings."""
+
+    default_city: str = ""
+    proxy_url: str | None = None
+    timeout: float = 15.0
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, str]) -> WeatherConfig:
+        raw_timeout = _cfg_val(values, "WEATHER_TIMEOUT")
+        try:
+            timeout = float(raw_timeout) if raw_timeout else 15.0
+        except ValueError:
+            timeout = 15.0
+        timeout = max(2.0, min(60.0, timeout))
+        return cls(
+            default_city=_cfg_val(values, "WEATHER_DEFAULT_CITY"),
+            proxy_url=_resolve_http_proxy(values, "WEATHER_PROXY"),
+            timeout=timeout,
+        )
+
+
+@dataclass(frozen=True)
 class LabConfig:
     """Optional real-model, Gmail, and shell configuration; missing entries degrade cleanly."""
 
     llm: Endpoint | None = None
+    vlm: Endpoint | None = None
     embedding: Endpoint | None = None
     embedding_dimensions: int = 1024
     gmail: GmailConfig | None = None
@@ -259,6 +449,10 @@ class LabConfig:
     gmail_proxy: str | None = None
     gmail_token_path: str | None = None
     qq: QQShellConfig = field(default_factory=QQShellConfig)
+    mail: MailShellConfig = field(default_factory=MailShellConfig)
+    web: WebToolsConfig = field(default_factory=WebToolsConfig)
+    calendar: CalendarConfig = field(default_factory=CalendarConfig)
+    weather: WeatherConfig = field(default_factory=WeatherConfig)
 
     def __post_init__(self) -> None:
         if type(self.embedding_dimensions) is not int or not 1 <= self.embedding_dimensions <= 4096:
@@ -293,7 +487,12 @@ class LabConfig:
             dimensions = 1024
         dimensions = max(1, min(4096, dimensions))
 
-        gmail_proxy = _cfg_val(values, "GMAIL_PROXY") or None
+        gmail_proxy = (
+            _cfg_val(values, "GMAIL_PROXY")
+            or _cfg_val(values, "HTTP_PROXY")
+            or _cfg_val(values, "WEB_PROXY")
+            or None
+        )
         gmail_creds_path = _cfg_val(values, "GMAIL_CREDENTIALS") or None
         gmail_token_path = _cfg_val(values, "GMAIL_TOKEN_PATH") or None
         raw_gmail_timeout = _cfg_val(values, "GMAIL_AUTH_TIMEOUT")
@@ -329,6 +528,7 @@ class LabConfig:
 
         return cls(
             llm=_optional_endpoint("LLM", 90.0),
+            vlm=_optional_endpoint("VLM", 90.0),
             embedding=_optional_endpoint("EMBED", 60.0),
             embedding_dimensions=dimensions,
             gmail=gmail_cfg,
@@ -336,11 +536,16 @@ class LabConfig:
             gmail_proxy=gmail_proxy,
             gmail_token_path=gmail_token_path,
             qq=QQShellConfig.from_values(values),
+            mail=MailShellConfig.from_values(values),
+            web=WebToolsConfig.from_values(values),
+            calendar=CalendarConfig.from_values(values),
+            weather=WeatherConfig.from_values(values),
         )
 
     def public(self) -> dict[str, object]:
         return {
             "llm": {"model": self.llm.model, "base_url": self.llm.base_url} if self.llm else None,
+            "vlm": {"model": self.vlm.model, "base_url": self.vlm.base_url} if self.vlm else None,
             "embedding": (
                 {
                     "model": self.embedding.model,
@@ -351,6 +556,26 @@ class LabConfig:
                 else None
             ),
             "gmail": {"configured": self.gmail is not None},
+            "mail": {
+                "sensor_id": self.mail.sensor_id,
+                "poll_interval_s": self.mail.poll_interval_s,
+                "ignore_promotions": self.mail.ignore_promotions,
+                "allow_send": self.mail.allow_send,
+            },
+            "web": {
+                "provider": self.web.provider,
+                "tavily_configured": bool(self.web.tavily_api_key),
+                "brave_configured": bool(self.web.brave_api_key),
+                "searxng_configured": bool(self.web.searxng_url),
+                "max_results": self.web.max_results,
+            },
+            "calendar": {
+                "backend": self.calendar.backend,
+                "default_days": self.calendar.default_days,
+            },
+            "weather": {
+                "default_city": self.weather.default_city,
+            },
             "qq": {
                 "ws_url": self.qq.ws_url,
                 "primary_user": self.qq.primary_user,

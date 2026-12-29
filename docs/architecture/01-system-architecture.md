@@ -19,8 +19,8 @@
 MSub 是一个**去中心化主体认知运行时（Decentralized Subject Cognitive Runtime）**。与将大语言模型（LLM）置于系统顶层充当“任务编排器”或“全局事务总管”的主流 Agent 架构不同，MSub 在工程上严格实施以下结构反转：
 
 1. **无意识容器为底层宿主**：由 `UnconsciousContainer` 统一承载单调物理时间 `Δt`、各子系统暂存信号的自然衰减与充放电演化、无状态实时门槛竞选，以及全局广播分发。
-2. **当代 LLM 为舞台内平权模块**：意识流模块（`ConsciousnessSubsystem`）嵌于容器内部，不持有全局工具调度表，亦无权绕过广播总线直接读写任何其他子系统的私有状态。
-3. **事件与阈值交叉驱动**：系统在无外部刺激且内部无信号越过门槛时保持**零轮询彻底休眠**；在日常交互或内部长程张力越线时，则通过按需全局广播 `(Focus, Stage)` 驱动近连续意识流、异步记忆联想与外显言行闭环。
+2. **当代 LLM 为舞台内平权模块**：推理流模块（`ReasoningSubsystem`）嵌于容器内部，不持有全局工具调度表，亦无权绕过广播总线直接读写任何其他子系统的私有状态。
+3. **事件与阈值交叉驱动**：系统在无外部刺激且内部无信号越过门槛时保持**零轮询彻底休眠**；在日常交互或内部长程张力越线时，则通过按需全局广播 `(Focus, Stage)` 驱动近连续推理流、异步记忆联想与外显言行闭环。
 
 ### 1.2 四条架构级硬红线（System Invariants）
 
@@ -118,8 +118,8 @@ class SignalKind(str, Enum):
     SENSORY_ONSET = "sensory_onset"          # 外部物理变化或自身外显重传入刺激
     MEMORY_ECHO = "memory_echo"              # 异步记忆检索回声
     EFFERENCE_COPY = "efference_copy"        # 进行中或刚完成的外显动作副本
-    THOUGHT = "thought"                      # 意识流内部默念（不触发外显动作）
-    VOLITION = "volition"                    # 意识流外显言行意向（由动作子系统认领）
+    THOUGHT = "thought"                      # 推理流内部默念（不触发外显动作）
+    VOLITION = "volition"                    # 推理流外显言行意向（由动作子系统认领）
     EPISODIC_INTENTION = "episodic_intention"  # 临时意图 / 近期在途任务（分钟~小时级）
     LONG_TERM_DRIVE = "long_term_drive"      # 长期计划 / 未竟关切（周~月级）
     CUSTOM = "custom"                        # 开源扩展插件自定义信号
@@ -188,7 +188,7 @@ class Subsystem(Protocol):
     # def bind(self, ctx: RuntimeContext) -> None: ...
 
 
-class StreamingConsciousness(Subsystem, Protocol):
+class StreamingReasoning(Subsystem, Protocol):
     """舞台内流式自回归意识模块的扩展接收契约。"""
 
     @property
@@ -232,7 +232,7 @@ sequenceDiagram
     participant Ctx as "RuntimeContext / Clock"
     participant Con as "UnconsciousContainer"
     participant Bus as "BroadcastBus"
-    participant LLM as "ConsciousnessSubsystem"
+    participant LLM as "ReasoningSubsystem"
 
     Sub->>Ctx: 写入新信号并调用 notify_signal_changed()
     Ctx->>Con: 触发即时评估 evaluate(now_ms)
@@ -261,7 +261,7 @@ sequenceDiagram
 1. **采样冻结**：遍历全部注册子系统，将满足 $P_j(t^*) > P_{\min}$ 的信号映射为不可变 `StageItemSnapshot` 元组（按 `presence_p` 降序排列），并提取胜出项快照 `focus`。
 2. **容器级放电**：在派发任何回调之前，立即将胜出信号包络执行放电状态跃迁（`fired_count += 1`、`last_fired_ms = t_star`，使 $U_{i^*}(t^{*+}) = 0$）。
 3. **审计落盘**：向 `TraceLog` 写入本次点火的完整快照与门槛诊断记录。
-4. **异步扇出**：通过 `BroadcastBus` 向所有子系统非阻塞派发 `BroadcastPacket`（若 `ConsciousnessSubsystem.is_streaming` 为真，则路由至其 `on_interrupt_broadcast` 钩子，否则路由至 `on_broadcast`）。
+4. **异步扇出**：通过 `BroadcastBus` 向所有子系统非阻塞派发 `BroadcastPacket`（若 `ReasoningSubsystem.is_streaming` 为真，则路由至其 `on_interrupt_broadcast` 钩子，否则路由至 `on_broadcast`）。
 5. **重排唤醒**：更新或清除下一次 `t_cross` 唤醒句柄。
 
 ---
@@ -272,7 +272,7 @@ sequenceDiagram
 
 ### 4.1 六类基准子系统统一参数量纲表
 
-为确保无状态实时门槛 $\Theta(t)$ 与跨模块竞选在同一标尺下工作，所有子系统的 $P_0, U_0, \kappa$ 必须严格归一化于 `[0.0, 1.0]`。系统在时间轴上形成**“秒级闪念（意识流）— 分/时级在途事项（临时意图）— 周/月级底色驱力（长期倾向）”**的三阶完整光谱：
+为确保无状态实时门槛 $\Theta(t)$ 与跨模块竞选在同一标尺下工作，所有子系统的 $P_0, U_0, \kappa$ 必须严格归一化于 `[0.0, 1.0]`。系统在时间轴上形成**“秒级闪念（推理流）— 分/时级在途事项（临时意图）— 周/月级底色驱力（长期倾向）”**的三阶完整光谱：
 
 | 子系统标识 | 核心信号类型 | 初始 $U_0$ 范围 | 挂念度 $\kappa$ | 痕迹寿命 $\tau_P$ | 不应期 $\tau_R$ | 计入 $\mathcal{A}_{\text{short}}$ |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -304,7 +304,7 @@ sequenceDiagram
 
 该子系统专门填补“30 秒意识短时闪念”与“数月长期人生倾向”之间的**分钟 ~ 小时级在途事项空白**（对应认知科学中的前瞻性记忆与近期未竟意图，如*“刚答应帮对方对比两份资料”*、*“水壶还在火上”*、*“等日志发来后排查”*）：
 
-- **严禁复辟“步骤状态机 / 工作流事务表”红线**：`IntentionSubsystem` **只维护未竟意图的挂念张力与触发条件，绝不存储 `Step 1 -> Step 2 -> Step 3` 的执行编排图（DAG）或工具调度步骤**。当打断结束、实时门槛 $\Theta(t)$ 在白天交互间隙回落至 `0.30` 左右时，该子系统凭借高于长程倾向的中程张力（$\kappa \in [0.35, 0.55]$，无需等到深夜）赢得广播，将未竟意图重新推回舞台；至于具体下一步如何执行，完全由舞台内的意识流（LLM）结合记忆与当前 `Stage` 自主决策。
+- **严禁复辟“步骤状态机 / 工作流事务表”红线**：`IntentionSubsystem` **只维护未竟意图的挂念张力与触发条件，绝不存储 `Step 1 -> Step 2 -> Step 3` 的执行编排图（DAG）或工具调度步骤**。当打断结束、实时门槛 $\Theta(t)$ 在白天交互间隙回落至 `0.30` 左右时，该子系统凭借高于长程倾向的中程张力（$\kappa \in [0.35, 0.55]$，无需等到深夜）赢得广播，将未竟意图重新推回舞台；至于具体下一步如何执行，完全由舞台内的推理流（LLM）结合记忆与当前 `Stage` 自主决策。
 - **三项本地自治机制（均在 `on_broadcast` 内独立完成，零容器特判）**：
   1. **在途推进保鲜（Progress Refresh）**：当广播总线上出现持续推进该意图的动作副本或关联思考时，子系统在内部刷新该意图的活跃起点 `onset_ms` 并重置短不应期（`20s ~ 2m`）——顺畅干活时静默不催促，一旦半途被岔开停滞超过 $\tau_R$ 且现场安静下来，即自动回弹提醒接回正事；若琐碎临时意图被连续高优大事压制超过数小时（`>\tau_P`），则随 $P(t) \to 0$ 自然过期遗忘，不留永久僵尸工单。
   2. **条件线索点火（Cue-Triggered Ignition）**：对条件型临时任务（如*“等某人上线把结论发给他”*），平时保持低 $\kappa$ 潜伏；一旦在 `on_broadcast` 中监测到匹配的外部线索进入 `Focus`，立即提升其瞬时张力刺破 $\Theta(t)$ 触发广播。
@@ -315,9 +315,9 @@ sequenceDiagram
 - **长程张力源**：承载跨周至跨月尺度的底色动机与未竟关切（`stage_onset_ms = None, τκ = 30d, τP = 30s`）。未广播前 `P(t) == 0`，既不抬高 `Θ(t)` 也不泄露进 `Stage`；因其张力上限较低（`~0.22`），白天让位于外部交互与临时意图；当深夜外界与短时现场完全沉寂、$\Theta(t) \to U_{\text{floor}}$ 时，无需任何硬编码定时器即可自然赢得广播上台留痕 30 秒，并在点火瞬间放电进入小时级慢恢复期（彻底消除平息后毫秒级原地重启死锁）。
 - **广播回声自消解**：在 `on_broadcast` 中自主匹配目标达成证据，一旦判定某项关切已了结，立即在子系统内部将该信号的 `kappa <- 0.0` 并调用 `ctx.notify_signal_changed()`。
 
-### 4.7 舞台内意识流模块（`ConsciousnessSubsystem`）
+### 4.7 舞台内推理流模块（`ReasoningSubsystem`）
 
-意识流模块封装当代自回归流式 LLM，承担舞台内连续推演与外显意向拍板职责，核心内部机制包含四部分：
+推理流模块封装当代自回归流式 LLM，承担舞台内连续推演与外显意向拍板职责，核心内部机制包含四部分：
 
 1. **流式状态与中断无缝融合**：
    - `IDLE` 态收到广播时，启动新的自回归流式生成任务；
@@ -329,7 +329,7 @@ sequenceDiagram
    - 模块内部维护当前活跃思绪链的未闭合前驱引用 `active_open_envelope`；
    - 当顺着同一话头继续产出下一句念头，或当早先被打断悬空的疑问信号触发二次回弹广播（`packet.focus.signal_id` 命中本模块未闭合信号）并被本模块接住续写时，立即将旧信号的 `kappa <- 0.0`，把接力棒移交至最新产出的念头。
 4. **防超窗作弊视野裁剪器（Context Pruner）**：
-   - 每次组装送入底层 LLM 的历史意识流上下文时，严格按各历史念头包络在当前时刻 `now_ms` 的在场度过滤，**仅保留 $P(t) > P_{\min}$ 的近期在场片段**；已衰减归零的早期片段必须移出可见窗口（除非被记忆子系统作为 `MEMORY_ECHO` 重新广播上台），确保模型与舞台遵循完全一致的自然遗忘边界。
+   - 每次组装送入底层 LLM 的历史推理流上下文时，严格按各历史念头包络在当前时刻 `now_ms` 的在场度过滤，**仅保留 $P(t) > P_{\min}$ 的近期在场片段**；已衰减归零的早期片段必须移出可见窗口（除非被记忆子系统作为 `MEMORY_ECHO` 重新广播上台），确保模型与舞台遵循完全一致的自然遗忘边界。
 
 ---
 
@@ -383,7 +383,7 @@ src/
     ├── contracts/                  # 零依赖纯数据契约与 Protocol 接口层
     │   ├── clock.py                # RuntimeContext, CancelHandle
     │   ├── signals.py              # SignalKind, SignalEnvelope, StageItemSnapshot, BroadcastPacket
-    │   └── subsystem.py            # Subsystem, StreamingConsciousness, PreValveCalibrator
+    │   └── subsystem.py            # Subsystem, StreamingReasoning, PreValveCalibrator
     ├── core/                       # 无意识基础设施容器内核（零业务与零 LLM 供应商耦合）
     │   ├── clock_impl.py           # VirtualClock（确定性快进单测）与 RealTimeAsyncClock
     │   ├── dynamics.py             # P(t), U(t), Θ(t) 纯函数计算与最早越线时刻 t_cross 求解器
@@ -397,8 +397,8 @@ src/
     │   ├── action.py               # ActionSubsystem（volition 认领与动作副本维护）
     │   ├── intention.py            # IntentionSubsystem（分钟~小时级临时意图、在途保鲜与线索点火）
     │   ├── drive.py                # DriveSubsystem（周~月级长程未竟关切）
-    │   └── consciousness/          # ConsciousnessSubsystem（可插拔流式意识模块）
-    │       ├── backends.py         # ConsciousnessBackend / TemplateBackend / RecordingBackend
+    │   └── reasoning/          # ReasoningSubsystem（可插拔流式意识模块）
+    │       ├── backends.py         # ReasoningBackend / TemplateBackend / RecordingBackend
     │       ├── stream_engine.py    # IDLE/STREAMING 状态机与中断内联拼接
     │       ├── clause_parser.py    # 念头落点切分与 thought/volition 解析
     │       └── context_pruner.py   # 单话头接力棒闭合器与基于 P(t) 的视野同步裁剪

@@ -67,7 +67,7 @@ def test_gateway_multi_channel_single_connection(tmp_path: Path) -> None:
             reg = await ws.recv_json()
             assert reg is not None and reg["ok"] is True
             assert set(reg["channels"].keys()) == {"im_qq", "im_qq_g90001"}
-            assert set(session.consciousness.available_channels.keys()) == {"im_qq", "im_qq_g90001"}
+            assert set(session.reasoning.available_channels.keys()) == {"im_qq", "im_qq_g90001"}
 
             await ws.send_json(
                 {
@@ -214,7 +214,7 @@ def test_qq_onebot_shell_end_to_end(tmp_path: Path) -> None:
 
             assert mock_ob.auth_headers == ["Bearer test-token"]
             assert shell.self_id == "99999"
-            assert "测试群" in session.consciousness.available_channels.get("im_qq_g90001", "")
+            assert "测试群" in session.reasoning.available_channels.get("im_qq_g90001", "")
 
             now_ts = int(time.time())
             # 1. Filtered events: unauthorized private, unauthorized group, self-echo, stale backlog.
@@ -314,14 +314,14 @@ def test_qq_onebot_shell_end_to_end(tmp_path: Path) -> None:
                 and r.data.get("kind") == "sensory_onset"
                 and "今天天气不错" in r.data.get("payload", {}).get("text", "")
             ]
-            assert grp_env_sigs and grp_env_sigs[0].data["payload"]["channel"] == "env"
+            assert grp_env_sigs and grp_env_sigs[0].data["payload"]["stimulus_kind"] == "env"
             assert abs(grp_env_sigs[0].data["u0"] - 0.58) < 1e-6
 
             # 4. Fast-forward clock to quiet night (Theta decays back to U_floor),
             # then proactive nocturnal drive naturally ignites and delivers to owner's QQ (10001).
             session.clock.skip_to(session.clock.now_ms() + 180_000)
             await asyncio.sleep(0.05)
-            session.consciousness._backend = RecordingBackend(
+            session.reasoning._backend = RecordingBackend(
                 chunks=['<volition channel="im_qq">半夜想到明天早会，记得调闹钟</volition>']
             )
             before_count = len([a for a in mock_ob.actions if a.get("action") == "send_private_msg"])

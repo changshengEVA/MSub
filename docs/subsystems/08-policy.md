@@ -2,7 +2,7 @@
 
 ## 1. 定位与职责
 
-`PolicySubsystem`（[policy.py](../../src/msub/subsystems/policy.py)）是独立平权的第 9 个子系统，负责承载**行为准则约束**（如“主人要求不要在某个群里发言”）与**短期踩坑避障经验**（如“某群当前发送受阻，暂停继续发送”）。它平时彻底静默潜伏于台下，仅在意识流起念或对外发言 `VOLITION` 停留在刹车窗（`fired_count == 1`）时极速撞线拦截，守住 `INV-1 ~ INV-4`。
+`PolicySubsystem`（[policy.py](../../src/msub/subsystems/policy.py)）是独立平权的第 9 个子系统，负责承载**行为准则约束**（如“主人要求不要在某个群里发言”）与**短期踩坑避障经验**（如“某群当前发送受阻，暂停继续发送”）。它平时彻底静默潜伏于台下，仅在推理流起念或对外发言 `VOLITION` 停留在刹车窗（`fired_count == 1`）时极速撞线拦截，守住 `INV-1 ~ INV-4`。
 
 ## 2. 产出的信号与动力学参数
 
@@ -16,7 +16,7 @@
 ## 3. 权威来源防注入、内生立项与解除
 
 - **防群友注入边界**：`constraint` 规则仅接受 `sender_role == "owner"`（私聊或群内主人本人）或非群聊私聊 `dialog` 的立项与解除；公开群聊中普通群成员（`member`）的任何指令注入一律忽略。
-- **自动经验沉淀**：监听 `SENSORY_ONSET(channel="system", delivery_error=True)` 与 `EFFERENCE_COPY(failed=True)`，自动针对失败目标通道沉淀 `kind="experience", action_ban="speak"` 短期避障经验（默认 `30 min` 衰减）。
+- **自动经验沉淀**：监听 `SENSORY_ONSET(stimulus_kind="system", delivery_error=True)` 与 `EFFERENCE_COPY(failed=True)`，自动针对失败目标通道沉淀 `kind="experience", action_ban="speak"` 短期避障经验（默认 `30 min` 衰减）。
 - **提取与覆写/解除**：提供离线确定性 `RulePolicyExtractor` 与线上 `LLMPolicyExtractor`（预筛 `_POLICY_HINT_RE` 后按需调用，异常降级规则版）。同作用域新规则覆盖旧规则；权威解除指令（如“现在可以在群里说话了”）自动将旧项 `kappa ← 0.0` 自闭合。
 
 ## 4. 两级冲突判定与防死循环拦车三道保险
@@ -25,7 +25,7 @@
 
 1. **零延迟直判（通道禁言 `action_ban == "speak"`）**：对预备态 `VOLITION` 直接比对 `target_ch` 与 `scope_channel` / `scope_type`（0ms 同步触发 `u0=0.90` 撞穿 `~1.0 s` 刹车窗）。向非受限通道（如私聊 `im_qq`）解释“我没在群里说话”因目标通道不匹配直接放行，零误拦。
 2. **异步粗筛 + 冲突核验**：对 `THOUGHT` 及通用约束（`general`），经 `trigger_cues` / `RelevanceScorer` 粗筛后由 `RuleConflictJudge` / `LLMConflictJudge`（`0.75s` 短超时降级规则版）区分“合规复述/沉默”与“真正违背”。
-3. **防死循环三道保险**：维护 `refractory_ms = 20_000` 短不应期，并检查该提醒是否仍显著在场（`presence_p >= 0.30`，避免微弱残余尾迹将不应期拉长至 75s）；同一话头已提醒过后，若意识流权衡坚持再次发言，不再二次拦截，把最终拍板权还给舞台内的意识流。
+3. **防死循环三道保险**：维护 `refractory_ms = 20_000` 短不应期，并检查该提醒是否仍显著在场（`presence_p >= 0.30`，避免微弱残余尾迹将不应期拉长至 75s）；同一话头已提醒过后，若推理流权衡坚持再次发言，不再二次拦截，把最终拍板权还给舞台内的推理流。
 
 ## 5. 可观测性与经验导出
 

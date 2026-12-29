@@ -5,10 +5,20 @@ import asyncio
 from collections.abc import Callable, Mapping
 import os
 from pathlib import Path
+import time
 from typing import Any
 import uuid
 
-from msub.adapters import ClockTool, EmbeddingClient, GmailToolSuite, LabConfig, OpenAIStreamBackend
+from msub.adapters import (
+    CalendarToolSuite,
+    ClockTool,
+    EmbeddingClient,
+    GmailToolSuite,
+    LabConfig,
+    OpenAIStreamBackend,
+    WeatherTool,
+    WebToolSuite,
+)
 from msub.contracts.clock import CancelHandle
 from msub.core import RealTimeAsyncClock, TraceLog, TraceRecord, UnconsciousContainer, ValveParams
 from msub.profiles import (
@@ -27,7 +37,6 @@ from msub.lab.tracks import (
 from msub.subsystems import (
     ActionSubsystem,
     AuditorySensorySubsystem,
-    ConsciousnessSubsystem,
     DriveSubsystem,
     EmbeddingMemoryStore,
     EmbeddingRelevanceScorer,
@@ -41,6 +50,7 @@ from msub.subsystems import (
     LLMPolicyExtractor,
     MemorySubsystem,
     PolicySubsystem,
+    ReasoningSubsystem,
     RuleConsolidator,
     SqliteMarkdownArchiveStore,
     TemplateBackend,
@@ -100,13 +110,13 @@ class LabSession:
 
         self.clock: RealTimeAsyncClock
         self.trace: TraceLog
-        self.sensory: TextSensorySubsystem
+        self.text_sensory: TextSensorySubsystem
         self.visual_sensory: VisualSensorySubsystem
         self.auditory_sensory: AuditorySensorySubsystem
         self.archive: SqliteMarkdownArchiveStore
         self.knowledge_graph: EntityKnowledgeGraph
         self.memory: MemorySubsystem
-        self.consciousness: ConsciousnessSubsystem
+        self.reasoning: ReasoningSubsystem
         self.intention: IntentionSubsystem
         self.policy: PolicySubsystem
         self.drive: DriveSubsystem
@@ -188,12 +198,12 @@ class LabSession:
         mem_store, self._memory_label = self._resolve_memory_store()
 
         self.clock = RealTimeAsyncClock(start_ms=START_SIM_MS, speed=1.0, loop=self._loop)
-        self.trace = TraceLog()
+        self.trace = TraceLog(wall_clock=lambda: int(time.time() * 1000))
         self.trace.open_sink(self._data_dir / "sessions" / f"{self._session_id}.jsonl")
         for listener in tuple(self._trace_listeners):
             self.trace.subscribe(listener)
 
-        self.sensory = TextSensorySubsystem()
+        self.text_sensory = TextSensorySubsystem()
         self.visual_sensory = VisualSensorySubsystem()
         self.auditory_sensory = AuditorySensorySubsystem()
         self.archive = SqliteMarkdownArchiveStore(
@@ -220,7 +230,7 @@ class LabSession:
             if self._explicit_persona is not None
             else load_persona_from_dir(self._data_dir, fallback_root=self._fallback_persona_root)
         )
-        self.consciousness = ConsciousnessSubsystem(
+        self.reasoning = ReasoningSubsystem(
             backend_impl,
             persona=resolved_persona,
             available_channels=self._available_channels,
@@ -274,9 +284,9 @@ class LabSession:
                 self.clock.now_ms(),
                 {"message": f"工具 [{tool_name}] 返回：{result_text[:120]}"},
             )
-            self.sensory.ingest(
+            self.text_sensory.ingest(
                 f"（工具返回 · {tool_name}）{result_text}",
-                channel="tool",
+                stimulus_kind="tool",
                 extra_payload={"reply_to": meta.get("focus_id", "")},
             )
 
@@ -294,15 +304,34 @@ class LabSession:
         self.action.register_tool("gmail_search", gmail_suite.search)
         self.action.register_tool("gmail_read", gmail_suite.read)
         self.action.register_tool("gmail_thread", gmail_suite.thread)
+        self.action.register_tool("gmail_draft", gmail_suite.draft)
+        self.action.register_tool("gmail_send", gmail_suite.send)
+
+        web_suite = WebToolSuite(self._config.web, sleep=self.clock.sleep)
+        self.action.register_tool("web_search", web_suite.search)
+        self.action.register_tool("web_fetch", web_suite.fetch)
+
+        calendar_suite = CalendarToolSuite(
+            self._config,
+            data_dir=self._data_dir,
+            shared_gmail_dir=self._shared_gmail_dir,
+            sleep=self.clock.sleep,
+        )
+        self.action.register_tool("calendar_upcoming", calendar_suite.upcoming)
+        self.action.register_tool("calendar_add", calendar_suite.add)
+        self.action.register_tool("calendar_done", calendar_suite.done)
+
+        weather_tool = WeatherTool(self._config.weather, sleep=self.clock.sleep)
+        self.action.register_tool("weather", weather_tool.query)
 
         self.container = UnconsciousContainer(
             self.clock,
             [
-                self.sensory,
+                self.text_sensory,
                 self.visual_sensory,
                 self.auditory_sensory,
                 self.memory,
-                self.consciousness,
+                self.reasoning,
                 self.intention,
                 self.policy,
                 self.drive,
@@ -328,14 +357,14 @@ class LabSession:
             {
                 "message": (
                     f"实验台启动（session={self._session_id}）{profile_part}{persona_part} · "
-                    f"意识流={self._backend_label} · 记忆={self._memory_label}"
+                    f"推理流={self._backend_label} · 记忆={self._memory_label}"
                 )
             },
         )
 
         self.env_track = RandomEnvTrack(
             self.clock,
-            lambda txt: self.sensory.ingest(txt, channel="env"),
+            lambda txt: self.text_sensory.ingest(txt, stimulus_kind="env"),
             enabled=self._env_random_enabled,
         )
 
@@ -403,9 +432,9 @@ class LabSession:
         self._available_channels = normalized
         if reality_state is not None:
             self._reality_state = dict(reality_state)
-        self.consciousness.set_available_channels(self._available_channels)
-        if reality_state is not None and hasattr(self.consciousness, "set_reality_state"):
-            self.consciousness.set_reality_state(self._reality_state)
+        self.reasoning.set_available_channels(self._available_channels)
+        if reality_state is not None and hasattr(self.reasoning, "set_reality_state"):
+            self.reasoning.set_reality_state(self._reality_state)
         if reality_state is not None and hasattr(self, "policy"):
             self.policy.set_reality_state(self._reality_state)
 
@@ -413,7 +442,7 @@ class LabSession:
         return {
             "session_id": self._session_id,
             "profile_name": self._profile_name,
-            "has_persona": bool(self.consciousness.persona),
+            "has_persona": bool(self.reasoning.persona),
             "available_channels": dict(self._available_channels),
             "reality_state": dict(self._reality_state),
             "start_ms": START_SIM_MS,
@@ -450,11 +479,11 @@ class LabSession:
         ev_type = str(ev.get("type", "")).strip()
         text = str(ev.get("text", "")).strip()
         if ev_type == "dialog" and text:
-            self.sensory.ingest(text, channel="dialog")
+            self.text_sensory.ingest(text, stimulus_kind="dialog")
         elif ev_type == "env" and text:
-            self.sensory.ingest(text, channel="env")
+            self.text_sensory.ingest(text, stimulus_kind="env")
         elif ev_type == "work_error" and text:
-            self.sensory.ingest(text, channel="work")
+            self.text_sensory.ingest(text, stimulus_kind="work")
         elif ev_type == "intention" and text:
             cue = ev.get("cue")
             env = self.intention.add(text, cue=str(cue) if cue else None)
@@ -618,7 +647,7 @@ class LabSession:
                 if not text:
                     return {"ok": False, "error": "对话内容不能为空"}
                 origin = str(cmd.get("origin", "")).strip() or None
-                env = self.sensory.ingest(text, channel="dialog", origin=origin)
+                env = self.text_sensory.ingest(text, stimulus_kind="dialog", origin=origin)
                 return {"ok": True, "signal_id": env.signal_id}
 
             if action == "env":
@@ -626,7 +655,7 @@ class LabSession:
                 if not text:
                     return {"ok": False, "error": "环境事件不能为空"}
                 origin = str(cmd.get("origin", "")).strip() or None
-                env = self.sensory.ingest(text, channel="env", origin=origin)
+                env = self.text_sensory.ingest(text, stimulus_kind="env", origin=origin)
                 return {"ok": True, "signal_id": env.signal_id}
 
             if action == "visual":
@@ -648,7 +677,7 @@ class LabSession:
 
             if action == "work_error":
                 text = str(cmd.get("text", "工作区报错：构建任务失败，退出码 1（找不到配置文件）")).strip()
-                env = self.sensory.ingest(text, channel="work")
+                env = self.text_sensory.ingest(text, stimulus_kind="work")
                 return {"ok": True, "signal_id": env.signal_id}
 
             if action == "add_intention":
@@ -765,7 +794,7 @@ class LabSession:
                 raw_text = str(cmd.get("text", "")).strip()
                 if len(raw_text) > MAX_PERSONA_CHARS:
                     return {"ok": False, "error": f"人格提示词不能超过 {MAX_PERSONA_CHARS} 字"}
-                self.consciousness.set_persona(raw_text)
+                self.reasoning.set_persona(raw_text)
                 if bool(cmd.get("persist", True)):
                     target = self._data_dir / PERSONA_FILENAME
                     if raw_text:

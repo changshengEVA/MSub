@@ -34,7 +34,7 @@ def _parse_attrs(raw: str) -> tuple[bool, str | None, str | None, str | None]:
 
 @dataclass(frozen=True)
 class Clause:
-    """Single parsed semantic clause emitted by the consciousness stream."""
+    """Single parsed semantic clause emitted by the reasoning stream."""
 
     kind: str  # "thought" | "volition"
     text: str

@@ -49,6 +49,11 @@ class BaseSubsystem:
         self._store = EnvelopeStore(p_min=p_min)
         self._ctx: RuntimeContext | None = None
         self._seq: int = 0
+        self.trace: Any = None
+
+    def _record_trace(self, event_type: str, now_ms: int, data: dict[str, Any]) -> None:
+        if self.trace is not None:
+            self.trace.record(event_type, int(now_ms), data)
 
     @property
     def name(self) -> str:

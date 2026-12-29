@@ -13,16 +13,23 @@
   const MIN_MS = 60 * 1000;
   const START_SIM_MS = 21 * HOUR_MS + 40 * MIN_MS;
   const SUBSYSTEM_KEYS = [
-    "sensory",
+    "sensory_text",
     "sensory_vision",
     "sensory_audio",
     "memory",
-    "consciousness",
+    "reasoning",
     "intention",
     "policy",
     "drive",
     "action",
   ];
+
+  function normalizeSource(src) {
+    const s = String(src || "");
+    if (s === "sensory") return "sensory_text";
+    if (s === "consciousness") return "reasoning";
+    return s;
+  }
 
   const KIND_MAP = {
     sensory_onset: "sensory",
@@ -109,7 +116,7 @@
   function cloneState(data) {
     return {
       signal_id: String(data.signal_id),
-      source: String(data.source),
+      source: normalizeSource(data.source),
       kind: String(data.kind),
       onset_ms: Number(data.onset_ms),
       p0: Number(data.p0),
@@ -146,6 +153,7 @@
     const sigMap = new Map();
     const broadcasts = [];
     const logs = [];
+    const diagnostics = [];
     const paramHist = [{ t: sessionStart - 1000, ...DEFAULT_PARAMS }];
     let logSeq = 1;
 
@@ -276,13 +284,13 @@
       return item;
     }
 
-    function channelLabel(ch) {
-      if (ch === "dialog") return "对话";
-      if (ch === "work") return "工作区报错";
-      if (ch === "tool") return "工具返回";
-      if (ch === "system") return "系统反馈";
-      if (ch === "env") return "环境";
-      return ch || "输入";
+    function stimulusKindLabel(sk) {
+      if (sk === "dialog") return "对话";
+      if (sk === "work") return "工作区报错";
+      if (sk === "tool") return "工具返回";
+      if (sk === "system") return "系统反馈";
+      if (sk === "env") return "环境";
+      return sk || "输入";
     }
 
     function pushVersion(sig, t, seq, state) {
@@ -305,6 +313,7 @@
       }
 
       if (type === "SIGNAL_EMITTED") {
+        const isBaseline = Boolean(d._baseline_snapshot);
         const st = cloneState(d);
         const mappedKind = KIND_MAP[st.kind] || st.kind;
         let sig = sigMap.get(st.signal_id);
@@ -315,10 +324,10 @@
             kind: mappedKind,
             rawKind: st.kind,
             text: String(st.payload.text || st.signal_id),
-            src: st.payload.channel || null,
+            src: st.payload.stimulus_kind || (mappedKind === "sensory" ? st.payload.channel : null) || null,
             origin: st.payload.origin || null,
             senderName: st.payload.sender_name || null,
-            targetChannel: st.payload.channel || null,
+            targetChannel: mappedKind !== "sensory" ? (st.payload.channel || null) : null,
             toolName: st.payload.tool || null,
             withdrawn: Boolean(st.payload.withdrawn),
             createdAt: t,
@@ -333,11 +342,18 @@
         if (st.payload && typeof st.payload === "object") {
           if (st.payload.origin) sig.origin = String(st.payload.origin);
           if (st.payload.sender_name) sig.senderName = String(st.payload.sender_name);
-          if (st.payload.channel) sig.targetChannel = String(st.payload.channel);
+          if (sig.kind === "sensory" && st.payload.stimulus_kind) {
+            sig.src = String(st.payload.stimulus_kind);
+          } else if (sig.kind !== "sensory" && st.payload.channel) {
+            sig.targetChannel = String(st.payload.channel);
+          }
           if (st.payload.tool) sig.toolName = String(st.payload.tool);
           sig.withdrawn = Boolean(st.payload.withdrawn);
         }
         pushVersion(sig, t, seq, st);
+        if (isBaseline) {
+          return;
+        }
         if (onSignal) onSignal(sig, rec);
 
         if (mappedKind === "sensory") {
@@ -345,7 +361,7 @@
             t,
             type: "external",
             sys: sig.sys,
-            meta: channelLabel(sig.src),
+            meta: stimulusKindLabel(sig.src),
             text: sig.text,
             sigId: sig.id,
             origin: sig.origin,
@@ -381,7 +397,11 @@
           const wasWithdrawn = Boolean(prev && prev.payload && prev.payload.withdrawn);
           const nowWithdrawn = Boolean(st.payload && st.payload.withdrawn);
           sig.withdrawn = nowWithdrawn;
-          if (st.payload && st.payload.channel) sig.targetChannel = String(st.payload.channel);
+          if (sig.kind !== "sensory" && st.payload && st.payload.channel) {
+            sig.targetChannel = String(st.payload.channel);
+          } else if (sig.kind === "sensory" && st.payload && st.payload.stimulus_kind) {
+            sig.src = String(st.payload.stimulus_kind);
+          }
           pushVersion(sig, t, seq, st);
           if (sig.kind === "volition" && nowWithdrawn && !wasWithdrawn) {
             appendLog({
@@ -406,7 +426,7 @@
         const sid = String(d.signal_id || "");
         const sig = sigMap.get(sid);
         const text = d.payload && d.payload.text ? String(d.payload.text) : (sig ? sig.text : sid);
-        appendLog({ t, type: "meta", sys: String(d.source || (sig ? sig.sys : "")), meta: "闭合 κ←0", text, sigId: sid });
+        appendLog({ t, type: "meta", sys: normalizeSource(d.source || (sig ? sig.sys : "")), meta: "闭合 κ←0", text, sigId: sid });
       } else if (type === "IGNITION_BROADCAST") {
         const focusId = String(d.focus_id || "");
         const sig = sigMap.get(focusId);
@@ -414,7 +434,7 @@
           n: Number(d.broadcast_id || broadcasts.length + 1),
           t,
           focusId,
-          sys: String(d.focus_source || (sig ? sig.sys : "sensory")),
+          sys: normalizeSource(d.focus_source || (sig ? sig.sys : "sensory_text")),
           kind: KIND_MAP[String(d.focus_kind || "")] || String(d.focus_kind || ""),
           text: String(d.focus_text || (sig ? sig.text : "")),
           u: Number(d.u || 0),
@@ -449,7 +469,7 @@
         appendLog({
           t,
           type: "meta",
-          sys: "consciousness",
+          sys: "reasoning",
           meta: "流式打断",
           text: `插入新广播（保留前缀 ${len} 字）`,
           sigId: d.focus_id ? String(d.focus_id) : undefined,
@@ -473,7 +493,48 @@
         appendLog({ t, type: "system", text: String(d.message || "") });
       } else if (type === "SUBSYSTEM_ERROR") {
         appendLog({ t, type: "system", text: `[错误/${String(d.source || "?")}] ${String(d.error || "")}` });
+      } else if (type.startsWith("DIAG_")) {
+        diagnostics.push({ seq, t, type, data: d });
       }
+    }
+
+    function diagnosticsForBroadcast(bRec) {
+      const out = {
+        llmContexts: [],
+        llmCompletes: [],
+        memoryRetrievals: [],
+        policyDecisions: [],
+        intentionDecisions: [],
+      };
+      if (!bRec) return out;
+      const bn = Number(bRec.n);
+      const genIds = new Set();
+      for (let i = 0; i < diagnostics.length; i++) {
+        const item = diagnostics[i];
+        const dd = item.data || {};
+        if (item.type === "DIAG_LLM_CONTEXT" && Number(dd.trigger_broadcast_id) === bn) {
+          out.llmContexts.push(dd);
+          if (dd.gen_id !== undefined && dd.gen_id !== null) genIds.add(Number(dd.gen_id));
+        } else if (item.type === "DIAG_MEMORY_RETRIEVAL" && Number(dd.broadcast_id) === bn) {
+          out.memoryRetrievals.push(dd);
+        } else if (item.type === "DIAG_POLICY_DECISION" && Number(dd.broadcast_id) === bn) {
+          out.policyDecisions.push(dd);
+        } else if (item.type === "DIAG_INTENTION_DECISION" && Number(dd.broadcast_id) === bn) {
+          out.intentionDecisions.push(dd);
+        }
+      }
+      for (let i = 0; i < diagnostics.length; i++) {
+        const item = diagnostics[i];
+        if (item.type !== "DIAG_LLM_COMPLETE") continue;
+        const dd = item.data || {};
+        if (
+          Number(dd.trigger_broadcast_id) === bn ||
+          (dd.gen_id !== undefined && dd.gen_id !== null && genIds.has(Number(dd.gen_id)))
+        ) {
+          out.llmCompletes.push(dd);
+        }
+      }
+      return out;
     }
 
     function updateClock(msg) {
@@ -507,6 +568,7 @@
       sigMap.clear();
       broadcasts.length = 0;
       logs.length = 0;
+      diagnostics.length = 0;
       paramHist.length = 0;
       paramHist.push({ t: sessionStart - 1000, ...DEFAULT_PARAMS });
       logSeq = 1;
@@ -529,8 +591,10 @@
       allSignals,
       broadcasts,
       logs,
+      diagnostics,
       paramHist,
       ingest,
+      diagnosticsForBroadcast,
       updateClock,
       reset,
       stateAt,

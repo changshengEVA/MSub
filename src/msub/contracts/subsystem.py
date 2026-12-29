@@ -24,8 +24,8 @@ class Subsystem(Protocol):
 
 
 @runtime_checkable
-class StreamingConsciousness(Subsystem, Protocol):
-    """Extension protocol for in-stage autoregressive streaming consciousness."""
+class StreamingReasoning(Subsystem, Protocol):
+    """Extension protocol for in-stage autoregressive streaming reasoning."""
 
     @property
     def is_streaming(self) -> bool: ...

@@ -14,7 +14,7 @@
 | `episodic_intention` | 带线索潜伏意图（`cue` 非空） | `0.85` | `0.10` | `30 s` | `2 h` | `60 s` | `0.10` | 同上 |
 | `episodic_intention` | 内生立项意图（`autonomous=True`） | `0.85` | `0.10` | `30 s` | `2 h` | `60 s` | `0.45`（无 cue）/ `0.15`（有 cue） | 同上 + `autonomous=True`（创建时锚定 `last_fired_ms=now, fired_count=1` 避免当轮抢断） |
 
-> **未上台不入 `Stage`**：临时意图创建时 `stage_onset_ms = None`，在台下潜伏期间 `P(t) == 0.0`——既不抬高实时门槛 `Θ(t)`，也不泄露进意识流 Prompt；仅当赢得广播或命中线索重武装夺冠后才上台留痕 `30 s`。
+> **未上台不入 `Stage`**：临时意图创建时 `stage_onset_ms = None`，在台下潜伏期间 `P(t) == 0.0`——既不抬高实时门槛 `Θ(t)`，也不泄露进推理流 Prompt；仅当赢得广播或命中线索重武装夺冠后才上台留痕 `30 s`。
 
 ## 3. 输入通道
 
@@ -28,7 +28,7 @@
   - 对非自身相关广播运行两级本地自治门控（[resolution.py](../../src/msub/subsystems/resolution.py)）：
     - 先经 `RelevanceScorer`（离线 `KeywordRelevanceScorer` / 在线 `EmbeddingRelevanceScorer`）初筛相关性；
     - 对高相关 `SENSORY_ONSET`（排除工具/工作返回）/ `VOLITION`（排除工具请求）再经 `ClosureJudge` 异步确认达成/取消后自主置 `κ ← 0.0`；
-    - 对高相关 `THOUGHT` / `VOLITION`（含工具调用）/ `EFFERENCE_COPY` 以及 `channel in ("tool", "work")` 的 `SENSORY_ONSET` 更新 `progress`、`progress_steps` 与合成展示 `text = f"{goal}（进展：{progress}）"`，刷新 `onset_ms` 与 `last_fired_ms`，并**同步刷新 `stage_onset_ms = t_now`** 让最新进展以高 `P`、零 `U` 伴随驻留 `Stage` 回显给意识流；
+    - 对高相关 `THOUGHT` / `VOLITION`（含工具调用）/ `EFFERENCE_COPY` 以及 `stimulus_kind in ("tool", "work")` 的 `SENSORY_ONSET` 更新 `progress`、`progress_steps` 与合成展示 `text = f"{goal}（进展：{progress}）"`，刷新 `onset_ms` 与 `last_fired_ms`，并**同步刷新 `stage_onset_ms = t_now`** 让最新进展以高 `P`、零 `U` 伴随驻留 `Stage` 回显给推理流；
   - **内生立项（Autonomous Intake）**：当未命中既有项、且文本通过轻量提示词预筛 `has_intention_hint()` 时，异步调用 `IntentionExtractor`（离线 `RuleIntentionExtractor` / 在线 `LLMIntentionExtractor`）识别新的未完成委托或自身承诺；立项前与现有活跃项做归一化/子串与 `_scorer` 去重。
 
 ## 4. 运转流程
@@ -48,7 +48,7 @@
 ## 6. 与其他子系统的交互
 
 - **接收**：来自感官的线索触发（`SENSORY_ONSET`），以及经两级本地自治门控监听的广播推进/达成证据（零 `closes` / `advances` ID 依赖）；
-- **引发**：恢复广播后，`ConsciousnessSubsystem` 会产生“又想起：……”默念，`MemorySubsystem` 也会借此检索相关记忆。
+- **引发**：恢复广播后，`ReasoningSubsystem` 会产生“又想起：……”默念，`MemorySubsystem` 也会借此检索相关记忆。
 
 ## 7. 可观测性
 

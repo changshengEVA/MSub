@@ -20,12 +20,12 @@ from msub.adapters import (
 from msub.core import UnconsciousContainer, VirtualClock
 from msub.subsystems import (
     ActionSubsystem,
-    ConsciousnessSubsystem,
+    ReasoningSubsystem,
     DriveSubsystem,
     InMemoryArchiveStore,
     KeywordMemoryStore,
     MemorySubsystem,
-    SensorySubsystem,
+    TextSensorySubsystem,
 )
 
 
@@ -307,16 +307,16 @@ def test_tool_perception_unquarantined_sparks_memory_echo() -> None:
                 yield "<thought>记起来早些时候扫到过林师兄的开题报告邮件。</thought>"
 
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     store = KeywordMemoryStore()
     archive = InMemoryArchiveStore()
     memory = MemorySubsystem(store, archive=archive, episode_gap_ms=15_000)
     drive = DriveSubsystem()
-    cons = ConsciousnessSubsystem(_Backend())
+    cons = ReasoningSubsystem(_Backend())
     action = ActionSubsystem(
         tool_result_sink=lambda tn, rt, m: sensory.ingest(
             f"（工具返回 · {tn}）{rt}",
-            channel="tool",
+            stimulus_kind="tool",
             extra_payload={"reply_to": m.get("focus_id", "")},
         )
     )
@@ -332,7 +332,7 @@ def test_tool_perception_unquarantined_sparks_memory_echo() -> None:
     container = UnconsciousContainer(clock, [sensory, memory, cons, drive, action])
 
     # Ask about something unrelated to the second email.
-    sensory.ingest("有没有顺丰快递邮件？", channel="dialog")
+    sensory.ingest("有没有顺丰快递邮件？", stimulus_kind="dialog")
     clock.advance_to(30_000)
 
     # Background email perception MUST have entered both physiological memory (per-line) and ArchiveStore!

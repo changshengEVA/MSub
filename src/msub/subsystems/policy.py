@@ -151,8 +151,8 @@ def _is_authorized_for_constraint(
     """Enforce source authority to prevent group prompt-injection into PolicySubsystem."""
     if kind != SignalKind.SENSORY_ONSET:
         return False, ""
-    stim_ch = str(payload.get("channel") or "").strip().lower()
-    if stim_ch != "dialog":
+    stim_kind = str(payload.get("stimulus_kind") or "").strip().lower()
+    if stim_kind != "dialog":
         return False, ""
     role = str(payload.get("sender_role") or "").strip().lower()
     scope = str(payload.get("channel_scope") or "").strip().lower()
@@ -163,8 +163,8 @@ def _is_authorized_for_constraint(
     is_group = scope == "group" or _is_group_channel(origin, reality_state)
     if is_group:
         return False, ""
-    # Private/local dialog channel (not a public group non-owner).
-    if role == "member":
+    # Private/local dialog channel (not a public group non-owner or external mail).
+    if role in ("member", "external_mail", "vip_mail"):
         return False, ""
     return True, "dialog"
 
@@ -877,14 +877,15 @@ class PolicySubsystem(BaseSubsystem):
         # 1. Auto-record short-term avoidance experiences from genuine delivery failures.
         if (
             focus.kind == SignalKind.SENSORY_ONSET
-            and str(payload.get("channel") or "").strip().lower() == "system"
+            and str(payload.get("stimulus_kind") or "").strip().lower() == "system"
             and bool(payload.get("delivery_error"))
         ):
             failed_ch = str(payload.get("failed_channel") or payload.get("origin") or "").strip().lower()
             reason = str(payload.get("failure_reason") or focus_text or "发送失败").strip()[:60]
             if failed_ch:
+                rule_txt = f"通道 {failed_ch} 当前外显发送受阻（{reason}），暂停向该通道发送消息"
                 self.add(
-                    f"通道 {failed_ch} 当前外显发送受阻（{reason}），暂停向该通道发送消息",
+                    rule_txt,
                     scope_channel=failed_ch,
                     action_ban="speak",
                     kind="experience",
@@ -892,20 +893,43 @@ class PolicySubsystem(BaseSubsystem):
                     authority="system",
                     tau_kappa_ms=DEFAULT_EXPERIENCE_TAU_KAPPA_MS,
                 )
+                self._record_trace(
+                    "DIAG_POLICY_DECISION",
+                    now,
+                    {
+                        "action": "experience_added",
+                        "rule": rule_txt,
+                        "scope_channel": failed_ch,
+                        "focus_id": focus.signal_id,
+                        "broadcast_id": int(packet.broadcast_id),
+                    },
+                )
             return
 
         if focus.kind == SignalKind.EFFERENCE_COPY and bool(payload.get("failed")):
             failed_ch = str(payload.get("channel") or "").strip().lower()
             reason = str(payload.get("failure_reason") or focus_text or "发送失败").strip()[:60]
             if failed_ch:
+                rule_txt = f"通道 {failed_ch} 刚才发送受阻（{reason}），暂停继续向该通道重试"
                 self.add(
-                    f"通道 {failed_ch} 刚才发送受阻（{reason}），暂停继续向该通道重试",
+                    rule_txt,
                     scope_channel=failed_ch,
                     action_ban="speak",
                     kind="experience",
                     source_origin="action",
                     authority="system",
                     tau_kappa_ms=DEFAULT_EXPERIENCE_TAU_KAPPA_MS,
+                )
+                self._record_trace(
+                    "DIAG_POLICY_DECISION",
+                    now,
+                    {
+                        "action": "experience_added",
+                        "rule": rule_txt,
+                        "scope_channel": failed_ch,
+                        "focus_id": focus.signal_id,
+                        "broadcast_id": int(packet.broadcast_id),
+                    },
                 )
             return
 
@@ -916,7 +940,7 @@ class PolicySubsystem(BaseSubsystem):
         if authorized and focus_text:
             if not _POLICY_HINT_RE.search(focus_text):
                 return
-            origin = str(payload.get("origin") or payload.get("channel") or "").strip().lower()
+            origin = str(payload.get("origin") or payload.get("stimulus_kind") or "").strip().lower()
 
             async def _intake() -> None:
                 extracted = await self._extractor.extract(focus_text, payload)
@@ -929,6 +953,18 @@ class PolicySubsystem(BaseSubsystem):
                         action_ban=extracted.action_ban,
                         rule_hint=extracted.rule if extracted.action_ban == "general" else None,
                     )
+                    self._record_trace(
+                        "DIAG_POLICY_DECISION",
+                        ctx.now_ms(),
+                        {
+                            "action": "intake_lift",
+                            "rule": extracted.rule,
+                            "scope_channel": extracted.scope_channel,
+                            "scope_type": extracted.scope_type,
+                            "focus_id": focus.signal_id,
+                            "broadcast_id": int(packet.broadcast_id),
+                        },
+                    )
                 else:
                     self.add(
                         extracted.rule,
@@ -939,6 +975,18 @@ class PolicySubsystem(BaseSubsystem):
                         trigger_cues=extracted.trigger_cues,
                         source_origin=origin,
                         authority=authority,
+                    )
+                    self._record_trace(
+                        "DIAG_POLICY_DECISION",
+                        ctx.now_ms(),
+                        {
+                            "action": "intake_add",
+                            "rule": extracted.rule,
+                            "scope_channel": extracted.scope_channel,
+                            "scope_type": extracted.scope_type,
+                            "focus_id": focus.signal_id,
+                            "broadcast_id": int(packet.broadcast_id),
+                        },
                     )
 
             ctx.spawn(_intake())
@@ -979,6 +1027,18 @@ class PolicySubsystem(BaseSubsystem):
                 scope_ch = str(ep.get("scope_channel") or "").strip().lower() or None
                 scope_type = str(ep.get("scope_type") or "").strip().lower() or None
                 if _channel_matches_scope(target_ch, scope_ch, scope_type, self._reality_state):
+                    self._record_trace(
+                        "DIAG_POLICY_DECISION",
+                        now,
+                        {
+                            "action": "sync_veto",
+                            "policy_id": env.signal_id,
+                            "rule": str(ep.get("rule") or ""),
+                            "target_channel": target_ch,
+                            "focus_id": focus.signal_id,
+                            "broadcast_id": int(packet.broadcast_id),
+                        },
+                    )
                     self._fire_intervention(env, now, ctx)
                     return  # One policy reminder per brake cycle prevents alarm pile-up.
                 continue
@@ -1016,6 +1076,17 @@ class PolicySubsystem(BaseSubsystem):
                 # Tier 2: conflict verification (mention != violation).
                 is_bad = await self._conflict_judge.is_conflict(
                     ep, focus.kind, payload, focus_text, self._reality_state
+                )
+                self._record_trace(
+                    "DIAG_POLICY_DECISION",
+                    ctx.now_ms(),
+                    {
+                        "action": "conflict_intervene" if is_bad else "conflict_pass",
+                        "policy_id": env.signal_id,
+                        "rule": str(ep.get("rule") or ""),
+                        "focus_id": focus.signal_id,
+                        "broadcast_id": int(packet.broadcast_id),
+                    },
                 )
                 if not is_bad:
                     continue

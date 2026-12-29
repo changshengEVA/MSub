@@ -4,7 +4,7 @@
 
 MSub 已将感官入口拆分为 **3 个独立注册的平权子系统**（容器总子系统数由 6 扩为 8），均通过 `SignalKind.SENSORY_ONSET` 进入舞台：
 
-1. **`TextSensorySubsystem`**（[sensory_text.py](../../src/msub/subsystems/sensory_text.py)，默认 `name="sensory"`，`modality="text"`）：**当前主力激活**，承载所有文本交互（IM、桌面聊天、工具返回、系统受阻反馈等）。保留兼容别名 `SensorySubsystem = TextSensorySubsystem`（[sensory.py](../../src/msub/subsystems/sensory.py)）。
+1. **`TextSensorySubsystem`**（[sensory_text.py](../../src/msub/subsystems/sensory_text.py)，默认 `name="sensory_text"`，`modality="text"`）：**当前主力激活**，承载所有文本交互（IM、桌面聊天、工具返回、系统受阻反馈等）。三类感官严格对称平权（已移除旧兼容别名 `SensorySubsystem`）。
 2. **`VisualSensorySubsystem`**（[sensory_vision.py](../../src/msub/subsystems/sensory_vision.py)，默认 `name="sensory_vision"`，`modality="vision"`）：独立平权骨架，暂留极简桩实现，用于后续接入视觉变化边缘检测、图片/屏幕事件与 VLM 转译（静态不变背景不得持续发射高 `P` 信号）。
 3. **`AuditorySensorySubsystem`**（[sensory_audio.py](../../src/msub/subsystems/sensory_audio.py)，默认 `name="sensory_audio"`，`modality="audio"`）：独立平权骨架，暂留极简桩实现，用于后续接入 VAD 起音门控、流式 ASR 与副语言韵律特征。
 
@@ -14,9 +14,9 @@ MSub 已将感官入口拆分为 **3 个独立注册的平权子系统**（容�
 
 `TextSensorySubsystem` 默认值定义见 [sensory_text.py](../../src/msub/subsystems/sensory_text.py)：
 
-| `kind` | `channel` | `p0` | 默认 `u0` | 默认 `τP` | `τR` | `κ` | `payload` 字段 |
+| `kind` | `stimulus_kind` | `p0` | 默认 `u0` | 默认 `τP` | `τR` | `κ` | `payload` 字段 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `sensory_onset` | `"dialog"` | `0.90` | `0.85` | `6000 ms` | `1000 ms` | `0.0` | `text`, `channel`, `modality="text"`, 可选 `origin`, `percept_id` |
+| `sensory_onset` | `"dialog"` | `0.90` | `0.85` | `6000 ms` | `1000 ms` | `0.0` | `text`, `stimulus_kind`, `modality="text"`, 可选 `origin`, `percept_id` |
 | `sensory_onset` | `"env"` | `0.90` | `0.62` | `5000 ms` | `1000 ms` | `0.0` | 同上 |
 | `sensory_onset` | `"work"` | `0.90` | `0.80` | `6000 ms` | `1000 ms` | `0.0` | 同上 |
 | `sensory_onset` | `"tool"` | `0.90` | `0.80` | `6000 ms` | `1000 ms` | `0.0` | 同上 |
@@ -27,7 +27,7 @@ MSub 已将感官入口拆分为 **3 个独立注册的平权子系统**（容�
 
 ### 来源通道 `origin` 与放电前融合 `percept_id`
 
-- **来源通道 `origin`**：外部外壳接入 `ShellGateway` 时填入（如 `im_qq`、`avatar_desktop`），与显著度预设 `channel` 正交解耦，并在 `ContextPruner` 中呈现为 `[感官余音 · 来自 im_qq]`。
+- **来源通道 `origin` 与刺激性质 `stimulus_kind`**：`origin`（外部通信来源端点，如 `im_qq`、`avatar_desktop`）与 `stimulus_kind`（刺激显著度预设：`dialog` / `env` / `work` / `tool` / `system` / `other`）正交解耦，`channel` 专留给外显路由通道；并在 `ContextPruner` 中呈现为 `[感官余音 · 来自 im_qq]`。
 - **放电前 `percept_id` 融合**：`TextSensorySubsystem.ingest(..., percept_id="...", coalesce=True)` 支持在对应包络尚未夺冠放电（`fired_count == 0`）且仍存活时原地更新文本与 `onset_ms`，避免同一句话的渐进刷新铺满舞台。
 
 所有参数 `u0 / p0 / tau_p_ms` 均可在调用 `ingest()` 时按需显式覆盖。因为 `κ = 0.0`，感官脉冲**最多只会触发一次广播放电**；广播后仅保留衰减中的 `P(t)` 作为短时现场底色并抬高 `Θ(t)`。
@@ -43,7 +43,7 @@ MSub 已将感官入口拆分为 **3 个独立注册的平权子系统**（容�
 
 ## 3. 输入通道
 
-- **外部 API**：`ingest(text, channel="dialog", *, u0=None, p0=0.9, tau_p_ms=None) -> SignalEnvelope`。
+- **外部 API**：`ingest(text, stimulus_kind="dialog", *, u0=None, p0=0.9, tau_p_ms=None) -> SignalEnvelope`。
 - **广播反应**：不覆写 `on_broadcast`，收到广播时什么都不做（纯输入源）。
 
 ## 4. 运转流程
@@ -69,7 +69,7 @@ MSub 已将感官入口拆分为 **3 个独立注册的平权子系统**（容�
 ## 6. 与其他子系统的交互
 
 感官子系统只往舞台投放 `SENSORY_ONSET` 广播：
-- `ConsciousnessSubsystem` 看到后会启动（或中断续写）流式生成；
+- `ReasoningSubsystem` 看到后会启动（或中断续写）流式生成；
 - `MemorySubsystem` 会自治编码该文本并异步检索关联记忆；
 - `IntentionSubsystem` 会检查是否命中某条带 `cue` 的潜伏意图关键词；
 - `ActionSubsystem` 会忽略它（非 `VOLITION`）。

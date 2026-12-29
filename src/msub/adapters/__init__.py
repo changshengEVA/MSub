@@ -1,37 +1,93 @@
-"""External HTTP model and Gmail adapters (config, JSON client, Embedding, SSE, Gmail OAuth2)."""
+"""External HTTP model, Gmail, web, calendar, and weather adapters."""
+from msub.adapters.calendar_tool import (
+    GOOGLE_CALENDAR_SCOPE,
+    CalendarItem,
+    CalendarToolSuite,
+    parse_calendar_add_arg,
+    parse_datetime_expr,
+)
 from msub.adapters.clock_tool import ClockTool, format_clock_reading
 from msub.adapters.config import (
+    CalendarConfig,
     Endpoint,
     GmailConfig,
     LabConfig,
+    MailShellConfig,
     QQShellConfig,
+    WeatherConfig,
+    WebToolsConfig,
     load_env_values,
     load_gmail_client_json,
     read_env,
 )
 from msub.adapters.embedding import EmbeddingClient
-from msub.adapters.gmail import GmailClient, GmailError, GmailOAuthManager, GmailToolSuite
+from msub.adapters.gmail import (
+    GMAIL_COMPOSE_SCOPE,
+    GMAIL_READONLY_SCOPE,
+    GmailClient,
+    GmailError,
+    GmailMessageEnvelope,
+    GmailOAuthManager,
+    GmailToolSuite,
+    load_touched_threads,
+    parse_compose_arg,
+    record_touched_thread,
+    resolve_gmail_credentials,
+)
 from msub.adapters.http_json import ModelAPIError, post_json
 from msub.adapters.llm_stream import OpenAIStreamBackend, parse_sse_line, parse_sse_lines
+from msub.adapters.weather_tool import WeatherTool, WeatherToolError
+from msub.adapters.web_tools import (
+    WebSearchResult,
+    WebToolError,
+    WebToolSuite,
+    extract_html_title_and_text,
+    parse_ddg_html,
+    validate_public_http_url,
+)
 
 __all__ = [
+    "CalendarConfig",
+    "CalendarItem",
+    "CalendarToolSuite",
     "ClockTool",
     "EmbeddingClient",
     "Endpoint",
+    "GMAIL_COMPOSE_SCOPE",
+    "GMAIL_READONLY_SCOPE",
+    "GOOGLE_CALENDAR_SCOPE",
     "GmailClient",
     "GmailConfig",
     "GmailError",
+    "GmailMessageEnvelope",
     "GmailOAuthManager",
     "GmailToolSuite",
     "LabConfig",
+    "MailShellConfig",
     "ModelAPIError",
     "OpenAIStreamBackend",
     "QQShellConfig",
+    "WeatherConfig",
+    "WeatherTool",
+    "WeatherToolError",
+    "WebSearchResult",
+    "WebToolError",
+    "WebToolSuite",
+    "WebToolsConfig",
+    "extract_html_title_and_text",
     "format_clock_reading",
     "load_env_values",
     "load_gmail_client_json",
+    "load_touched_threads",
+    "parse_calendar_add_arg",
+    "parse_compose_arg",
+    "parse_datetime_expr",
+    "parse_ddg_html",
     "parse_sse_line",
     "parse_sse_lines",
     "post_json",
     "read_env",
+    "record_touched_thread",
+    "resolve_gmail_credentials",
+    "validate_public_http_url",
 ]

@@ -2,13 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 import mimetypes
 from pathlib import Path
+import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from msub.core.trace import TraceRecord
+from msub.diagnostics import (
+    list_diagnostic_sources,
+    load_trace_jsonl,
+    save_clip_bundle,
+    slice_to_track,
+    slice_trace,
+)
 from msub.gateway import ShellGateway, is_websocket_upgrade
 from msub.lab.session import LabSession
 from msub.profiles import ProfileInUseError, ProfileManager, validate_env_name
@@ -24,7 +33,16 @@ from msub.lab.tracks import (
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_MAX_BODY_BYTES = 1024 * 1024
+_MAX_BODY_BYTES = 16 * 1024 * 1024
+_SAFE_DIAG_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+_ALLOWED_CLIP_FILES: dict[str, str] = {
+    "report.html": "text/html; charset=utf-8",
+    "dynamics.svg": "image/svg+xml; charset=utf-8",
+    "report.md": "text/markdown; charset=utf-8",
+    "clip.jsonl": "application/x-ndjson; charset=utf-8",
+    "repro_track.json": "application/json; charset=utf-8",
+    "manifest.json": "application/json; charset=utf-8",
+}
 _STATUS_TEXT = {
     200: "OK",
     400: "Bad Request",
@@ -232,7 +250,9 @@ class LabServer:
             if req is None:
                 return
             method, raw_target, headers, body = req
-            path = urlsplit(raw_target).path
+            parsed_url = urlsplit(raw_target)
+            path = parsed_url.path
+            query_params = parse_qs(parsed_url.query)
 
             if method == "GET" and path == "/ws/shell":
                 if not is_websocket_upgrade(headers):
@@ -414,6 +434,192 @@ class LabServer:
                 return
             if method == "GET" and path == "/api/events":
                 await self._handle_sse(writer)
+                return
+            if method == "GET" and path == "/api/diagnostics/sources":
+                snap = self.session.state_snapshot()
+                sources = list_diagnostic_sources(self.session.data_dir)
+                await self._send_json(
+                    writer,
+                    200,
+                    {"ok": True, **sources, "current_session_id": snap.get("session_id")},
+                )
+                return
+            if method == "GET" and path == "/api/diagnostics/source":
+                kind = str((query_params.get("kind") or ["session"])[0]).strip().lower()
+                src_id = str((query_params.get("id") or [""])[0]).strip()
+                if kind not in ("session", "clip") or not _SAFE_DIAG_ID_RE.fullmatch(src_id):
+                    await self._send_json(writer, 400, {"ok": False, "error": "非法的诊断源参数"})
+                    return
+                if kind == "session":
+                    base_dir = (self.session.data_dir / "sessions").resolve()
+                    target_path = (base_dir / f"{src_id}.jsonl").resolve()
+                else:
+                    base_dir = (self.session.data_dir / "clips").resolve()
+                    target_path = (base_dir / src_id / "clip.jsonl").resolve()
+                if not str(target_path).startswith(str(base_dir)):
+                    await self._send_json(writer, 403, {"ok": False, "error": "Forbidden"})
+                    return
+                if not target_path.is_file():
+                    await self._send_json(writer, 404, {"ok": False, "error": "诊断源不存在"})
+                    return
+                recs = load_trace_jsonl(target_path)
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "ok": True,
+                        "kind": kind,
+                        "id": src_id,
+                        "records": [r.to_dict() for r in recs],
+                    },
+                )
+                return
+            if method == "POST" and path == "/api/diagnostics/clip":
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except ValueError:
+                    await self._send_json(writer, 400, {"ok": False, "error": "Invalid JSON body"})
+                    return
+                if not isinstance(payload, dict):
+                    await self._send_json(writer, 400, {"ok": False, "error": "Expected JSON object"})
+                    return
+                snap = self.session.state_snapshot()
+                raw_recs = payload.get("records")
+                if isinstance(raw_recs, list):
+                    recs = [TraceRecord.from_dict(r) for r in raw_recs if isinstance(r, dict)]
+                    sid = str(payload.get("session_id") or "offline")
+                else:
+                    recs = list(self.session.trace.records)
+                    sid = str(snap.get("session_id") or "live")
+                if not recs:
+                    await self._send_json(writer, 400, {"ok": False, "error": "当前没有可截取的 trace 记录"})
+                    return
+                times = [r.timestamp_ms for r in recs]
+                min_t, max_t = min(times), max(times)
+                if payload.get("start_ms") is not None or payload.get("end_ms") is not None:
+                    start_ms = int(payload["start_ms"]) if payload.get("start_ms") is not None else min_t
+                    end_ms = int(payload["end_ms"]) if payload.get("end_ms") is not None else max_t
+                elif payload.get("last_ms") is not None:
+                    dur = max(0, int(payload["last_ms"]))
+                    end_ms = max_t
+                    start_ms = max(min_t, end_ms - dur)
+                else:
+                    start_ms, end_ms = min_t, max_t
+                if start_ms > end_ms:
+                    start_ms, end_ms = end_ms, start_ms
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                clip_id = f"clip-{stamp}-{sid[:6]}"
+                clips_root = (self.session.data_dir / "clips").resolve()
+                out_dir = clips_root / clip_id
+                suffix = 1
+                while out_dir.exists():
+                    suffix += 1
+                    clip_id = f"clip-{stamp}-{sid[:6]}-{suffix}"
+                    out_dir = clips_root / clip_id
+                manifest = save_clip_bundle(
+                    recs,
+                    out_dir,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    session_id=sid,
+                    profile_name=str(snap.get("profile_name") or ""),
+                )
+                saved_track_id: str | None = None
+                if payload.get("save_track"):
+                    clip = slice_trace(
+                        recs,
+                        start_ms,
+                        end_ms,
+                        session_id=sid,
+                        profile_name=str(snap.get("profile_name") or ""),
+                    )
+                    track_obj = slice_to_track(clip)
+                    raw_tid = payload.get("track_id")
+                    saved_track_id = save_user_track(
+                        self.session.user_tracks_dir,
+                        str(raw_tid) if raw_tid else None,
+                        track_obj,
+                    )
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "ok": True,
+                        "clip_id": clip_id,
+                        "clip_dir": str(out_dir),
+                        "track_id": saved_track_id,
+                        "urls": {
+                            "html": f"/api/clips/{clip_id}/report.html",
+                            "svg": f"/api/clips/{clip_id}/dynamics.svg",
+                            "md": f"/api/clips/{clip_id}/report.md",
+                            "jsonl": f"/api/clips/{clip_id}/clip.jsonl",
+                            "track": f"/api/clips/{clip_id}/repro_track.json",
+                        },
+                        "manifest": manifest,
+                    },
+                )
+                return
+            if method == "POST" and path == "/api/diagnostics/to_track":
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except ValueError:
+                    await self._send_json(writer, 400, {"ok": False, "error": "Invalid JSON body"})
+                    return
+                if not isinstance(payload, dict):
+                    await self._send_json(writer, 400, {"ok": False, "error": "Expected JSON object"})
+                    return
+                snap = self.session.state_snapshot()
+                raw_recs = payload.get("records")
+                if isinstance(raw_recs, list):
+                    recs = [TraceRecord.from_dict(r) for r in raw_recs if isinstance(r, dict)]
+                    sid = str(payload.get("session_id") or "offline")
+                else:
+                    recs = list(self.session.trace.records)
+                    sid = str(snap.get("session_id") or "live")
+                if not recs:
+                    await self._send_json(writer, 400, {"ok": False, "error": "当前没有可转换的 trace 记录"})
+                    return
+                times = [r.timestamp_ms for r in recs]
+                min_t, max_t = min(times), max(times)
+                start_ms = int(payload["start_ms"]) if payload.get("start_ms") is not None else min_t
+                end_ms = int(payload["end_ms"]) if payload.get("end_ms") is not None else max_t
+                if start_ms > end_ms:
+                    start_ms, end_ms = end_ms, start_ms
+                clip = slice_trace(
+                    recs,
+                    start_ms,
+                    end_ms,
+                    session_id=sid,
+                    profile_name=str(snap.get("profile_name") or ""),
+                )
+                track = slice_to_track(clip, name=str(payload["name"]).strip() if payload.get("name") else None)
+                raw_tid = payload.get("track_id")
+                saved_id = save_user_track(
+                    self.session.user_tracks_dir,
+                    str(raw_tid) if raw_tid else None,
+                    track,
+                )
+                await self._send_json(writer, 200, {"ok": True, "id": saved_id, "track": track})
+                return
+            if method == "GET" and path.startswith("/api/clips/"):
+                rest = path[len("/api/clips/") :]
+                parts = rest.split("/", 1)
+                if len(parts) != 2:
+                    await self._send_bytes(writer, 404, "text/plain; charset=utf-8", b"Not Found")
+                    return
+                clip_id, fname = parts[0], parts[1]
+                if not _SAFE_DIAG_ID_RE.fullmatch(clip_id) or fname not in _ALLOWED_CLIP_FILES:
+                    await self._send_json(writer, 400, {"ok": False, "error": "非法的切片文件路径"})
+                    return
+                base_dir = (self.session.data_dir / "clips").resolve()
+                target_path = (base_dir / clip_id / fname).resolve()
+                if not str(target_path).startswith(str(base_dir)):
+                    await self._send_bytes(writer, 403, "text/plain; charset=utf-8", b"Forbidden")
+                    return
+                if not target_path.is_file():
+                    await self._send_bytes(writer, 404, "text/plain; charset=utf-8", b"Not Found")
+                    return
+                await self._send_bytes(writer, 200, _ALLOWED_CLIP_FILES[fname], target_path.read_bytes())
                 return
             if method == "GET" and path == "/api/trace.jsonl":
                 sink_path = self.session.trace.sink_path

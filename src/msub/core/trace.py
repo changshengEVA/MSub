@@ -1,7 +1,7 @@
 """Structured immutable event trace log with optional JSONL sink."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -38,25 +38,44 @@ class TraceRecord:
     event_type: str
     timestamp_ms: int
     data: dict[str, Any]
+    wall_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "seq": self.seq,
             "event_type": self.event_type,
             "timestamp_ms": self.timestamp_ms,
             "data": self.data,
         }
+        if self.wall_ms is not None:
+            out["wall_ms"] = int(self.wall_ms)
+        return out
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> TraceRecord:
+        wall_raw = raw.get("wall_ms")
+        wall_ms = int(wall_raw) if wall_raw is not None else None
+        raw_data = raw.get("data")
+        data = dict(raw_data) if isinstance(raw_data, Mapping) else {}
+        return cls(
+            seq=int(raw.get("seq", 0)),
+            event_type=str(raw.get("event_type", "")),
+            timestamp_ms=int(raw.get("timestamp_ms", 0)),
+            data=data,
+            wall_ms=wall_ms,
+        )
 
 
 class TraceLog:
     """Append-only structured trace stream supporting subscribers and JSONL export."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, wall_clock: Callable[[], int] | None = None) -> None:
         self._seq: int = 0
         self._records: list[TraceRecord] = []
         self._subscribers: list[Callable[[TraceRecord], None]] = []
         self._sink: TextIO | None = None
         self._sink_path: Path | None = None
+        self._wall_clock = wall_clock
 
     @property
     def records(self) -> list[TraceRecord]:
@@ -94,11 +113,13 @@ class TraceLog:
 
     def record(self, event_type: str, timestamp_ms: int, data: dict[str, Any]) -> TraceRecord:
         self._seq += 1
+        wall_ms = int(self._wall_clock()) if self._wall_clock is not None else None
         rec = TraceRecord(
             seq=self._seq,
             event_type=event_type,
             timestamp_ms=int(timestamp_ms),
             data=data,
+            wall_ms=wall_ms,
         )
         self._records.append(rec)
         if self._sink is not None:

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from datetime import datetime
 import inspect
 import json
+from pathlib import Path
 import re
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
@@ -12,6 +14,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import webbrowser
 
 from msub.core.trace import TraceRecord
+from msub.diagnostics import save_clip_bundle
 from msub.lab.session import LabSession
 from msub.profiles import ProfileInUseError, ProfileManager, validate_env_name
 from msub.shells.base import GatewayShellClient
@@ -43,10 +46,10 @@ def project_trace_for_chat(
             return None
 
         if kind == "sensory_onset":
-            channel = str(payload.get("channel", ""))
+            stim_kind = str(payload.get("stimulus_kind") or payload.get("channel") or "")
             origin = str(payload.get("origin") or "").strip().lower()
             sender = str(payload.get("sender_name") or "").strip()
-            if channel == "dialog":
+            if stim_kind == "dialog":
                 if loc and origin and origin != loc:
                     body = f"{sender}: {text}" if sender else text
                     return {
@@ -57,11 +60,11 @@ def project_trace_for_chat(
                         "text": body,
                     }
                 return {"seq": rec.seq, "t": rec.timestamp_ms, "role": "user", "text": text}
-            if channel == "tool":
+            if stim_kind == "tool":
                 return {"seq": rec.seq, "t": rec.timestamp_ms, "role": "inner", "tag": "返回", "text": text}
-            if channel == "system":
+            if stim_kind == "system":
                 return {"seq": rec.seq, "t": rec.timestamp_ms, "role": "inner", "tag": "系统", "text": text}
-            if channel == "env" and loc and origin and origin != loc:
+            if stim_kind == "env" and loc and origin and origin != loc:
                 body = f"{sender}: {text}" if sender else text
                 return {
                     "seq": rec.seq,
@@ -70,7 +73,7 @@ def project_trace_for_chat(
                     "tag": f"环境·{origin}",
                     "text": body,
                 }
-            tag = "环境" if channel == "env" else "事件"
+            tag = "环境" if stim_kind == "env" else "事件"
             return {"seq": rec.seq, "t": rec.timestamp_ms, "role": "inner", "tag": tag, "text": text}
 
         if kind == "thought":
@@ -441,9 +444,9 @@ class DesktopChatBridge:
                 )
                 return {"ok": ok, "error": None if ok else "发送至大脑网关失败"}
             if self._session is not None:
-                env = self._session.sensory.ingest(
+                env = self._session.text_sensory.ingest(
                     clean,
-                    channel="dialog",
+                    stimulus_kind="dialog",
                     origin=self._local_channel,
                     extra_payload=owner_meta,
                 )
@@ -575,3 +578,68 @@ class DesktopChatBridge:
             return {"ok": False}
         opened = bool(webbrowser.open(self._lab_url))
         return {"ok": opened, "url": self._lab_url}
+
+    def capture_clip(self, duration_ms: int = 300_000, open_report: bool = True) -> dict[str, Any]:
+        dur = max(0, int(duration_ms))
+        if self._session is not None:
+            def _clip() -> dict[str, Any]:
+                recs = list(self._session.trace.records)
+                if not recs:
+                    return {"ok": False, "error": "当前没有可截取的记录"}
+                snap = self._session.state_snapshot()
+                sid = str(snap.get("session_id") or "chat")
+                prof = str(snap.get("profile_name") or "")
+                times = [r.timestamp_ms for r in recs]
+                min_t, max_t = min(times), max(times)
+                end_ms = max_t
+                start_ms = max(min_t, end_ms - dur) if dur > 0 else min_t
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                clip_id = f"clip-{stamp}-{sid[:6]}"
+                clips_root = (self._session.data_dir / "clips").resolve()
+                out_dir = clips_root / clip_id
+                suffix = 1
+                while out_dir.exists():
+                    suffix += 1
+                    clip_id = f"clip-{stamp}-{sid[:6]}-{suffix}"
+                    out_dir = clips_root / clip_id
+                manifest = save_clip_bundle(
+                    recs,
+                    out_dir,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    session_id=sid,
+                    profile_name=prof,
+                )
+                report_html = Path(manifest["files"]["report_html"]).resolve()
+                if open_report:
+                    webbrowser.open(report_html.as_uri())
+                return {
+                    "ok": True,
+                    "clip_id": clip_id,
+                    "clip_dir": str(out_dir),
+                    "report_html": str(report_html),
+                    "anomalies": int(manifest.get("anomaly_count", 0)),
+                    "manifest": manifest,
+                }
+
+            return self._call_on_loop(_clip)
+
+        if self._remote is not None:
+            payload: dict[str, Any] = {"save": True}
+            if dur > 0:
+                payload["last_ms"] = dur
+            res = self._call_on_loop(
+                lambda: self._remote.http_json("POST", "/api/diagnostics/clip", payload)
+            )
+            if (
+                open_report
+                and isinstance(res, dict)
+                and res.get("ok")
+                and self._lab_url
+                and isinstance(res.get("urls"), dict)
+                and res["urls"].get("html")
+            ):
+                webbrowser.open(self._lab_url.rstrip("/") + str(res["urls"]["html"]))
+            return res
+
+        return {"ok": False, "error": "未连接大脑"}

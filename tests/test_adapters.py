@@ -23,6 +23,10 @@ def test_read_env_and_lab_config_optional(tmp_path: Path, monkeypatch: pytest.Mo
             "LLM_MODEL",
             "LLM_API_KEY",
             "LLM_TIMEOUT",
+            "VLM_BASE_URL",
+            "VLM_MODEL",
+            "VLM_API_KEY",
+            "VLM_TIMEOUT",
             "EMBED_BASE_URL",
             "EMBED_MODEL",
             "EMBED_API_KEY",
@@ -46,6 +50,7 @@ def test_read_env_and_lab_config_optional(tmp_path: Path, monkeypatch: pytest.Mo
 
     cfg = LabConfig.load(env_file)
     assert cfg.llm is not None
+    assert cfg.vlm is None
     assert cfg.embedding is None  # incomplete → None, never raises
     assert cfg.embedding_dimensions == 256
     pub = str(cfg.public())
@@ -82,6 +87,78 @@ def test_legacy_m_agent_env_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("MSUB_LLM_MODEL", "msub-env")
     cfg2 = LabConfig.load(env_file)
     assert cfg2.llm is not None and cfg2.llm.model == "msub-env"
+
+
+def test_vlm_endpoint_side_by_side_with_text_llm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for prefix in ("MSUB_", "M_AGENT_"):
+        for suffix in (
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+            "LLM_API_KEY",
+            "LLM_TIMEOUT",
+            "VLM_BASE_URL",
+            "VLM_MODEL",
+            "VLM_API_KEY",
+            "VLM_TIMEOUT",
+        ):
+            monkeypatch.delenv(prefix + suffix, raising=False)
+
+    # 1) Empty MSUB_VLM_* placeholders alongside populated M_AGENT_LLM_* -> llm loaded, vlm None.
+    env_blank = tmp_path / "blank.env"
+    env_blank.write_text(
+        "M_AGENT_LLM_BASE_URL=https://api.deepseek.com/v1\n"
+        "M_AGENT_LLM_MODEL=deepseek-chat\n"
+        "M_AGENT_LLM_API_KEY=sk-deepseek-test\n"
+        "MSUB_VLM_BASE_URL=\n"
+        "MSUB_VLM_MODEL=\n"
+        "MSUB_VLM_API_KEY=\n"
+        "MSUB_VLM_TIMEOUT=90\n",
+        encoding="utf-8",
+    )
+    cfg_blank = LabConfig.load(env_blank)
+    assert cfg_blank.llm is not None and cfg_blank.llm.model == "deepseek-chat"
+    assert cfg_blank.vlm is None
+    assert cfg_blank.public()["vlm"] is None
+
+    # 2) Populated MSUB_VLM_* coexists with M_AGENT_LLM_* and never leaks API key in public().
+    env_full = tmp_path / "full.env"
+    env_full.write_text(
+        "M_AGENT_LLM_BASE_URL=https://api.deepseek.com/v1\n"
+        "M_AGENT_LLM_MODEL=deepseek-chat\n"
+        "M_AGENT_LLM_API_KEY=sk-deepseek-test\n"
+        "MSUB_VLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1\n"
+        "MSUB_VLM_MODEL=qwen-vl-max\n"
+        "MSUB_VLM_API_KEY=sk-vlm-secret-xyz\n"
+        "MSUB_VLM_TIMEOUT=45\n",
+        encoding="utf-8",
+    )
+    cfg_full = LabConfig.load(env_full)
+    assert cfg_full.llm is not None and cfg_full.llm.model == "deepseek-chat"
+    assert cfg_full.vlm is not None
+    assert cfg_full.vlm.model == "qwen-vl-max"
+    assert cfg_full.vlm.timeout == 45.0
+    pub = cfg_full.public()
+    assert pub["vlm"] == {
+        "model": "qwen-vl-max",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    }
+    assert "sk-vlm-secret-xyz" not in str(pub)
+
+    # 3) Legacy M_AGENT_VLM_* works, and MSUB_VLM_* takes precedence over M_AGENT_VLM_*.
+    env_legacy = tmp_path / "legacy.env"
+    env_legacy.write_text(
+        "M_AGENT_VLM_BASE_URL=https://api.example.com/v1\n"
+        "M_AGENT_VLM_MODEL=legacy-vlm\n"
+        "M_AGENT_VLM_API_KEY=sk-legacy-vlm\n",
+        encoding="utf-8",
+    )
+    cfg_legacy = LabConfig.load(env_legacy)
+    assert cfg_legacy.vlm is not None and cfg_legacy.vlm.model == "legacy-vlm"
+
+    monkeypatch.setenv("M_AGENT_VLM_MODEL", "legacy-env-vlm")
+    monkeypatch.setenv("MSUB_VLM_MODEL", "msub-env-vlm")
+    cfg_override = LabConfig.load(env_legacy)
+    assert cfg_override.vlm is not None and cfg_override.vlm.model == "msub-env-vlm"
 
 
 def test_endpoint_validation() -> None:

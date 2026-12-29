@@ -26,7 +26,7 @@ class VisualSensorySubsystem(BaseSubsystem):
         self,
         description: str,
         *,
-        channel: str = "env",
+        stimulus_kind: str = "env",
         origin: str | None = None,
         u0: float = 0.72,
         p0: float = 0.88,
@@ -35,7 +35,7 @@ class VisualSensorySubsystem(BaseSubsystem):
     ) -> SignalEnvelope:
         payload: dict[str, Any] = dict(extra_payload) if extra_payload else {}
         payload["text"] = str(description)
-        payload["channel"] = str(channel)
+        payload["stimulus_kind"] = str(stimulus_kind)
         payload["modality"] = self.modality
 
         clean_origin = str(origin).strip().lower() if origin is not None else ""

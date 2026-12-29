@@ -47,11 +47,11 @@ def _format_progress_summary(
     focus_text: str,
 ) -> str:
     tool_name = str(focus_payload.get("tool") or "").strip()
-    stim_ch = str(focus_payload.get("channel") or "").strip().lower()
+    stim_kind = str(focus_payload.get("stimulus_kind") or "").strip().lower()
     if focus_kind == SignalKind.VOLITION and tool_name:
         arg = _short_snippet(focus_text, 32)
         return f"已调用工具 {tool_name}（{arg}）" if arg else f"已调用工具 {tool_name}"
-    if focus_kind == SignalKind.SENSORY_ONSET and stim_ch == "tool":
+    if focus_kind == SignalKind.SENSORY_ONSET and stim_kind == "tool":
         return f"已收到工具返回：{_short_snippet(focus_text, 48)}"
     if focus_kind == SignalKind.EFFERENCE_COPY:
         return _short_snippet(focus_text, 48)
@@ -221,8 +221,8 @@ class IntentionSubsystem(BaseSubsystem):
         now = ctx.now_ms()
         focus_payload = dict(focus.payload) if isinstance(focus.payload, Mapping) else {}
         is_tool_request = bool(focus_payload.get("tool"))
-        stim_ch = str(focus_payload.get("channel") or "").strip().lower()
-        is_tool_or_work_return = focus.kind == SignalKind.SENSORY_ONSET and stim_ch in ("tool", "work")
+        stim_kind = str(focus_payload.get("stimulus_kind") or "").strip().lower()
+        is_tool_or_work_return = focus.kind == SignalKind.SENSORY_ONSET and stim_kind in ("tool", "work")
 
         # Skip preliminary unclosed speech volitions in readiness window.
         if (
@@ -252,6 +252,18 @@ class IntentionSubsystem(BaseSubsystem):
                     env.kappa = max(env.kappa, 0.45)
                     cue_triggered_ids.add(env.signal_id)
                     cue_changed = True
+                    goal_txt = str((env.payload.get("goal") if isinstance(env.payload, Mapping) else "") or "")
+                    self._record_trace(
+                        "DIAG_INTENTION_DECISION",
+                        now,
+                        {
+                            "action": "cue_triggered",
+                            "signal_id": env.signal_id,
+                            "goal": goal_txt,
+                            "focus_id": focus.signal_id,
+                            "broadcast_id": int(packet.broadcast_id),
+                        },
+                    )
 
         if cue_changed:
             ctx.notify_signal_changed()
@@ -304,6 +316,18 @@ class IntentionSubsystem(BaseSubsystem):
                     and not is_tool_or_work_return
                 ):
                     resolved = await self._judge.is_resolved(concern_text, focus_text, focus.kind)
+                    self._record_trace(
+                        "DIAG_INTENTION_DECISION",
+                        ctx.now_ms(),
+                        {
+                            "action": "closure_resolved" if resolved else "closure_kept",
+                            "signal_id": sid,
+                            "goal": concern_text,
+                            "relevance": round(float(rel), 4),
+                            "focus_id": focus.signal_id,
+                            "broadcast_id": int(packet.broadcast_id),
+                        },
+                    )
                     if resolved:
                         env = self._store.get(sid)
                         if env is not None and env.kappa > 0.0:
@@ -325,7 +349,19 @@ class IntentionSubsystem(BaseSubsystem):
                 if extracted is not None and extracted.goal.strip():
                     t_now = ctx.now_ms()
                     if not await self._is_duplicate_goal(extracted.goal, t_now):
-                        self._add_autonomous(extracted, t_now)
+                        new_env = self._add_autonomous(extracted, t_now)
+                        self._record_trace(
+                            "DIAG_INTENTION_DECISION",
+                            t_now,
+                            {
+                                "action": "autonomous_intake",
+                                "signal_id": new_env.signal_id,
+                                "goal": extracted.goal,
+                                "cue": extracted.cue,
+                                "focus_id": focus.signal_id,
+                                "broadcast_id": int(packet.broadcast_id),
+                            },
+                        )
                         changed = False  # _add_autonomous already calls notify_signal_changed()
 
             if changed:

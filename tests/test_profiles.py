@@ -210,16 +210,16 @@ def test_persona_lifecycle_clone_reset_fallback_session_and_cli(
             fallback_persona_root=root,
         )
         try:
-            assert session.consciousness.persona == "温和克制，像熟人聊天。"
+            assert session.reasoning.persona == "温和克制，像熟人聊天。"
             assert session.state_snapshot()["has_persona"] is True
 
             res = session.handle_command({"cmd": "set_persona", "text": "简洁直接，不废话。"})
             assert res == {"ok": True, "has_persona": True, "length": len("简洁直接，不废话。")}
-            assert session.consciousness.persona == "简洁直接，不废话。"
+            assert session.reasoning.persona == "简洁直接，不废话。"
             assert pm.get_persona("main") == "简洁直接，不废话。"
 
             session.switch_data_dir(pm.env_dir("alt"), profile_name="alt")
-            assert session.consciousness.persona == "温和克制，像熟人聊天。"
+            assert session.reasoning.persona == "温和克制，像熟人聊天。"
         finally:
             session.close()
 

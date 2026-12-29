@@ -77,7 +77,7 @@ def _channel_display(channel_key: str, payload: Mapping[str, Any]) -> str:
 
 @dataclass
 class WorkingMemoryItem:
-    """Single compact entry stored in ConsciousnessSubsystem's private buffer."""
+    """Single compact entry stored in ReasoningSubsystem's private buffer."""
 
     seq: int
     timestamp_ms: int
@@ -176,23 +176,23 @@ class WorkingMemoryBuffer:
             return
 
         if focus.kind == SignalKind.SENSORY_ONSET:
-            stim_ch = str(payload.get("channel") or "other").strip().lower()
-            if stim_ch == "tool":
+            stim_kind = str(payload.get("stimulus_kind") or "other").strip().lower()
+            if stim_kind == "tool":
                 ch_key = "tool"
                 ch_label = "工具返回"
                 speaker = ""
                 is_ph = False
-            elif stim_ch in ("system", "work"):
+            elif stim_kind in ("system", "work"):
                 ch_key = str(
                     payload.get("failed_channel")
                     or payload.get("origin")
-                    or stim_ch
+                    or stim_kind
                 ).strip().lower()
-                ch_label = "系统反馈" if stim_ch == "system" else "工作区"
+                ch_label = "系统反馈" if stim_kind == "system" else "工作区"
                 speaker = ""
                 is_ph = False
             else:
-                ch_key = str(payload.get("origin") or stim_ch).strip().lower()
+                ch_key = str(payload.get("origin") or stim_kind).strip().lower()
                 ch_label = _channel_display(ch_key, payload)
                 speaker = _speaker_label(payload)
                 is_ph = is_low_info_placeholder(text, has_media=bool(payload.get("has_media")))

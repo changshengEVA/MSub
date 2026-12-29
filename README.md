@@ -19,7 +19,7 @@
 
 主流拟人 Agent 往往依赖**表象补丁**：入口硬加 3 秒防抖等用户说完、被打断后维护显式任务挂起表、后台绑随机定时器逼模型没话找话。
 
-**MSub（MindSubstrata）** 做了一次彻底的结构反转——**撤掉舞台正上方的“LLM 总导演”**，将当代自回归流式模型置于无意识容器内部，降格为与感官、记忆、意图、准则、倾向、动作**完全平权**的意识流子系统：
+**MSub（MindSubstrata）** 做了一次彻底的结构反转——**撤掉舞台正上方的“LLM 总导演”**，将当代自回归流式模型置于无意识容器内部，降格为与感官、记忆、意图、准则、倾向、动作**完全平权**的推理流子系统：
 
 > **当代 LLM 真正缺失的不是推理或取舍能力，而是推理之外的整套无意识基底。**
 
@@ -87,6 +87,7 @@ msub env reset lab
 参考 [.env.example](.env.example) 在根目录创建 `.env`（覆盖优先级：`os.environ > data/envs/<name>/.env > 根目录 .env`；留空自动降级离线模板与关键词检索，并向后兼容旧版 `M_AGENT_*` 前缀）：
 
 - `MSUB_LLM_*` —— OpenAI 兼容流式对话接口（`BASE_URL` / `MODEL` / `API_KEY` / `TIMEOUT`）
+- `MSUB_VLM_*` —— 可选多模态视觉接口（主 `LLM` 为 DeepSeek 等纯文本模型时提供视觉能力）
 - `MSUB_EMBED_*` —— 可选向量检索接口（未配置时自动降级关键词记忆）
 - `MSUB_QQ_*` —— 可选 OneBot v11 / NapCatQQ 正向 WebSocket 与白名单配置
 - `MSUB_GMAIL_*` —— 可选只读 Gmail OAuth 2.0 凭证配置

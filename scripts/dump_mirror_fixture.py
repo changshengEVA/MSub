@@ -24,13 +24,13 @@ from msub.core import (  # noqa: E402
 from msub.lab.tracks import load_builtin_track, schedule_track  # noqa: E402
 from msub.subsystems import (  # noqa: E402
     ActionSubsystem,
-    ConsciousnessSubsystem,
     DriveSubsystem,
     IntentionSubsystem,
     KeywordMemoryStore,
     MemorySubsystem,
-    SensorySubsystem,
+    ReasoningSubsystem,
     TemplateBackend,
+    TextSensorySubsystem,
 )
 
 START_MS = 21 * 3_600_000 + 40 * 60_000
@@ -38,15 +38,15 @@ START_MS = 21 * 3_600_000 + 40 * 60_000
 
 def main() -> int:
     clock = VirtualClock(start_ms=START_MS)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     memory = MemorySubsystem(KeywordMemoryStore())
-    consciousness = ConsciousnessSubsystem(TemplateBackend(pace_ms=600))
+    reasoning = ReasoningSubsystem(TemplateBackend(pace_ms=600))
     intention = IntentionSubsystem()
     drive = DriveSubsystem()
     action = ActionSubsystem()
     container = UnconsciousContainer(
         clock,
-        [sensory, memory, consciousness, intention, drive, action],
+        [sensory, memory, reasoning, intention, drive, action],
         params=ValveParams(),
     )
 
@@ -58,7 +58,7 @@ def main() -> int:
         t = ev.get("type")
         txt = ev.get("text", "")
         if t == "dialog":
-            sensory.ingest(txt, channel="dialog")
+            sensory.ingest(txt, stimulus_kind="dialog")
         elif t == "intention":
             intention.add(txt)
 

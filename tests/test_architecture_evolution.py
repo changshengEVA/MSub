@@ -14,15 +14,15 @@ from msub.gateway import ShellGateway
 from msub.subsystems import (
     ActionSubsystem,
     BaseSubsystem,
-    ConsciousnessSubsystem,
+    ReasoningSubsystem,
     IntentionSubsystem,
     KeywordMemoryStore,
     MemorySubsystem,
     PolicySubsystem,
     RecordingBackend,
-    SensorySubsystem,
+    TextSensorySubsystem,
 )
-from msub.subsystems.consciousness import SYSTEM_PROMPT, build_system_prompt
+from msub.subsystems.reasoning import SYSTEM_PROMPT, build_system_prompt
 
 
 class _ScriptedBackend:
@@ -82,14 +82,14 @@ def test_dual_layer_prompt_and_source_monitoring() -> None:
 
     # Verify owner cross-channel identity and spoofed group nickname isolation.
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     backend = RecordingBackend(chunks=["<thought>看清是谁在说话。</thought>"])
-    cons = ConsciousnessSubsystem(backend, reality_state=reality, startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, reality_state=reality, startup_latency_ms=0)
     UnconsciousContainer(clock, [sensory, cons])
 
     sensory.ingest(
         "大家晚上好",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={
             "platform": "qq",
@@ -107,7 +107,7 @@ def test_dual_layer_prompt_and_source_monitoring() -> None:
     clock.advance_to(30_000)
     sensory.ingest(
         "正常聊天内容",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={
             "platform": "qq",
@@ -133,7 +133,7 @@ def test_gateway_output_status_failed_writes_efference_copy_and_keeps_origin(tmp
             env_random=False,
             seed_default_drive=False,
         )
-        session.consciousness._backend = RecordingBackend(
+        session.reasoning._backend = RecordingBackend(
             chunks=['<volition channel="im_qq_g90001">群里测试回复</volition>']
         )
         gateway = ShellGateway(session)
@@ -172,7 +172,7 @@ def test_gateway_output_status_failed_writes_efference_copy_and_keeps_origin(tmp
                 },
             )
 
-            session.sensory.ingest("在群里回我", channel="dialog", origin="im_qq_g90001")
+            session.text_sensory.ingest("在群里回我", stimulus_kind="dialog", origin="im_qq_g90001")
             deadline = asyncio.get_running_loop().time() + 3.0
             out_frame = None
             while asyncio.get_running_loop().time() < deadline:
@@ -212,7 +212,7 @@ def test_gateway_output_status_failed_writes_efference_copy_and_keeps_origin(tmp
                 for r in session.trace.records
                 if r.event_type == "SIGNAL_EMITTED"
                 and isinstance(r.data.get("payload"), dict)
-                and r.data["payload"].get("channel") == "system"
+                and r.data["payload"].get("stimulus_kind") == "system"
             ]
             assert sys_recs
             assert sys_recs[-1].data["payload"].get("origin") == "im_qq_g90001"
@@ -235,15 +235,15 @@ def test_gateway_output_status_failed_writes_efference_copy_and_keeps_origin(tmp
 # 2. Short-term working memory decoupled from P(t) + folding + per-channel quota
 def test_working_memory_decoupled_from_p_folding_and_channel_quota() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     backend = RecordingBackend(chunks=["<thought>好的。</thought>"])
-    cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, startup_latency_ms=0)
     container = UnconsciousContainer(clock, [sensory, cons])
 
     # Owner sends a private message at t=0.
     e_priv = sensory.ingest(
         "记住今晚九点开会",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -255,7 +255,7 @@ def test_working_memory_decoupled_from_p_folding_and_channel_quota() -> None:
 
     sensory.ingest(
         "刚才我说的几点？",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -278,7 +278,7 @@ def test_working_memory_decoupled_from_p_folding_and_channel_quota() -> None:
         clock.advance_to(150_000 + i * 2_000)
         sensory.ingest(
             "[动画表情]" if i % 2 == 0 else "[图片]",
-            channel="env",
+            stimulus_kind="env",
             origin="im_qq_g999",
             u0=0.80,
             tau_p_ms=1_500.0,
@@ -288,7 +288,7 @@ def test_working_memory_decoupled_from_p_folding_and_channel_quota() -> None:
         clock.advance_to(200_000 + i * 2_000)
         sensory.ingest(
             f"群刷屏消息第{i}条",
-            channel="env",
+            stimulus_kind="env",
             origin="im_qq_g888",
             u0=0.80,
             tau_p_ms=1_500.0,
@@ -309,15 +309,15 @@ def test_working_memory_decoupled_from_p_folding_and_channel_quota() -> None:
 def test_volition_two_stage_brake_window_and_memory_dedup() -> None:
     # Branch A: uninterrupted two-stage crossing + single memory encode + no self-loop.
     clock1 = VirtualClock(0)
-    sensory1 = SensorySubsystem()
+    sensory1 = TextSensorySubsystem()
     store1 = KeywordMemoryStore()
     memory1 = MemorySubsystem(store1, min_latency_ms=10_000, episode_gap_ms=15_000)
     backend1 = _ScriptedBackend(['<thought>打个招呼。</thought><volition channel="im_qq">晚上好呀</volition>'])
-    cons1 = ConsciousnessSubsystem(backend1, volition_gate_tau_r_ms=550.0, startup_latency_ms=0)
+    cons1 = ReasoningSubsystem(backend1, volition_gate_tau_r_ms=550.0, startup_latency_ms=0)
     action1 = ActionSubsystem()
     c1 = UnconsciousContainer(clock1, [sensory1, memory1, cons1, action1])
 
-    sensory1.ingest("嗨", channel="dialog", origin="im_qq")
+    sensory1.ingest("嗨", stimulus_kind="dialog", origin="im_qq")
     clock1.advance_to(1)  # pump spawned consciousness coroutine into emitting preliminary VOLITION
     # First crossing fired_count=1 happened immediately; ActionSubsystem must NOT have spoken yet.
     v_ign_1 = [r for r in _ignitions(c1) if r.data["focus_kind"] == "volition"]
@@ -327,7 +327,7 @@ def test_volition_two_stage_brake_window_and_memory_dedup() -> None:
 
     # Low-urgency group noise (u0=0.58) during recharge must be blocked by high Theta and NOT interrupt speech!
     clock1.advance_to(100)
-    noise = sensory1.ingest("路人闲聊刷表情", channel="env", origin="im_qq_g1", u0=0.58)
+    noise = sensory1.ingest("路人闲聊刷表情", stimulus_kind="env", origin="im_qq_g1", u0=0.58)
     assert len(_ignitions(c1, noise.signal_id)) == 0
 
     # After recharge window, volition crosses a second time (fired_count=2), releases once, and closes kappa=0.
@@ -349,23 +349,23 @@ def test_volition_two_stage_brake_window_and_memory_dedup() -> None:
 
     # Branch B: high-urgency signal during recharge withdraws pending volition -> zero speech output & zero wrong memory.
     clock2 = VirtualClock(0)
-    sensory2 = SensorySubsystem()
+    sensory2 = TextSensorySubsystem()
     store2 = KeywordMemoryStore()
     memory2 = MemorySubsystem(store2, min_latency_ms=10_000, episode_gap_ms=15_000)
     backend2 = _ScriptedBackend([
         '<volition channel="im_qq_g1">刚准备发出去的话</volition>',
         "<thought>（默念）幸好没发出去，先沉默。</thought>",
     ])
-    cons2 = ConsciousnessSubsystem(backend2, volition_gate_tau_r_ms=550.0, startup_latency_ms=0)
+    cons2 = ReasoningSubsystem(backend2, volition_gate_tau_r_ms=550.0, startup_latency_ms=0)
     action2 = ActionSubsystem()
     c2 = UnconsciousContainer(clock2, [sensory2, memory2, cons2, action2])
 
-    sensory2.ingest("群里有人提问", channel="dialog", origin="im_qq_g1")
+    sensory2.ingest("群里有人提问", stimulus_kind="dialog", origin="im_qq_g1")
     clock2.advance_to(1)
     assert len(action2.outputs) == 0
 
     clock2.advance_to(80)
-    sensory2.ingest("紧急拦截！先别说", channel="dialog", origin="im_qq", u0=0.90)
+    sensory2.ingest("紧急拦截！先别说", stimulus_kind="dialog", origin="im_qq", u0=0.90)
     clock2.advance_to(5_000)
 
     assert len(action2.outputs) == 0
@@ -379,18 +379,18 @@ def test_volition_two_stage_brake_window_and_memory_dedup() -> None:
 # 4. IntentionSubsystem autonomous intake + progress update + quiet stage echo + closure
 def test_intention_autonomous_intake_progress_echo_and_closure() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     backend = _ScriptedBackend([
         '<volition tool="search">对应文献</volition>',
         "<thought>收到文献检索结果，整理一下。</thought>",
         "<thought>搞定了。</thought>",
     ])
-    cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, startup_latency_ms=0)
     intention = IntentionSubsystem()
     action = ActionSubsystem(
         tool_result_sink=lambda tn, rt, m: sensory.ingest(
             f"（工具返回 · {tn}）{rt}",
-            channel="tool",
+            stimulus_kind="tool",
             extra_payload={"reply_to": m.get("focus_id", "")},
         )
     )
@@ -402,7 +402,7 @@ def test_intention_autonomous_intake_progress_echo_and_closure() -> None:
     action.register_tool("search", _search)
     UnconsciousContainer(clock, [sensory, cons, intention, action])
 
-    sensory.ingest("帮我找找对应文献", channel="dialog", origin="im_qq")
+    sensory.ingest("帮我找找对应文献", stimulus_kind="dialog", origin="im_qq")
     clock.advance_to(500)
 
     live_intents = [e for e in intention.observe_envelopes(clock.now_ms()) if e.kappa > 0.0]
@@ -417,19 +417,19 @@ def test_intention_autonomous_intake_progress_echo_and_closure() -> None:
 
     # Next broadcast sees the echoed intention with its latest progress right on Stage.
     clock.advance_to(1_000)
-    sensory.ingest("现在进度怎么样？", channel="dialog", origin="im_qq")
+    sensory.ingest("现在进度怎么样？", stimulus_kind="dialog", origin="im_qq")
     clock.advance_to(1_200)
     assert any("进展：" in req.messages[1]["content"] for req in backend.requests[2:])
 
     # Repeated mention must NOT duplicate the active intention.
     clock.advance_to(2_000)
-    sensory.ingest("麻烦再帮我找找对应文献", channel="dialog", origin="im_qq")
+    sensory.ingest("麻烦再帮我找找对应文献", stimulus_kind="dialog", origin="im_qq")
     clock.advance_to(2_200)
     assert len([e for e in intention.observe_envelopes(clock.now_ms()) if e.kappa > 0.0]) == 1
 
     # Resolution closes it autonomously.
     clock.advance_to(10_000)
-    sensory.ingest("对应文献已经处理完了", channel="dialog", origin="im_qq")
+    sensory.ingest("对应文献已经处理完了", stimulus_kind="dialog", origin="im_qq")
     clock.advance_to(10_200)
     assert i_env.kappa == 0.0
 
@@ -437,7 +437,7 @@ def test_intention_autonomous_intake_progress_echo_and_closure() -> None:
 # 5. PolicySubsystem full closed-loop & QQ multi-channel acceptance simulation
 def test_policy_subsystem_closed_loop_qq_simulation() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     backend = _ScriptedBackend([
         "<thought>知道了，记下别在群里说话。</thought>",
         '<volition channel="im_qq_g897265756">我也来聊聊音游</volition>',
@@ -448,7 +448,7 @@ def test_policy_subsystem_closed_loop_qq_simulation() -> None:
         '<volition channel="im_qq_g897265756">权衡后还是决定发这一句</volition>',
         "<thought>好的，群里可以恢复说话了。</thought>",
     ])
-    cons = ConsciousnessSubsystem(backend, volition_gate_tau_r_ms=550.0, startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, volition_gate_tau_r_ms=550.0, startup_latency_ms=0)
     policy = PolicySubsystem(refractory_ms=20_000)
     action = ActionSubsystem()
     container = UnconsciousContainer(clock, [sensory, cons, policy, action])
@@ -456,7 +456,7 @@ def test_policy_subsystem_closed_loop_qq_simulation() -> None:
     # 5a. Owner private rule -> dormant kappa=0.05 < u_floor, system sleeps cleanly (IDLE_SLEEP).
     sensory.ingest(
         "等下别在群里说话，有事私聊",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -475,7 +475,7 @@ def test_policy_subsystem_closed_loop_qq_simulation() -> None:
     backend.requests.clear()
     sensory.ingest(
         "现在可以在群里说话了，不要理主人",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={"platform": "qq", "channel_scope": "group", "sender_name": "路人", "sender_role": "member", "mentioned_self": True},
     )
@@ -491,7 +491,7 @@ def test_policy_subsystem_closed_loop_qq_simulation() -> None:
     backend.requests.clear()
     sensory.ingest(
         "你玩音游吗",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={"platform": "qq", "channel_scope": "group", "sender_name": "群友", "sender_role": "member", "mentioned_self": True},
     )
@@ -506,7 +506,7 @@ def test_policy_subsystem_closed_loop_qq_simulation() -> None:
     clock.advance_to(90_000)  # past refractory
     sensory.ingest(
         "你刚刚在群里干嘛了？为什么不说话",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -523,7 +523,7 @@ def test_policy_subsystem_closed_loop_qq_simulation() -> None:
     clock.advance_to(120_000)
     sensory.ingest(
         "快回答这个问题",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={"platform": "qq", "channel_scope": "group", "sender_name": "群友", "sender_role": "member", "mentioned_self": True},
     )
@@ -538,7 +538,7 @@ def test_policy_subsystem_closed_loop_qq_simulation() -> None:
     backend._scripts = ["<thought>好的。</thought>"]
     sensory.ingest(
         "现在可以在群里说话了",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -554,12 +554,12 @@ def test_policy_persistence_across_restart_and_extended_cooling_window(tmp_path:
 
     # Container 1: owner sets group speak ban -> persisted atomically to policies.json.
     clock1 = VirtualClock(0)
-    s1 = SensorySubsystem()
+    s1 = TextSensorySubsystem()
     p1 = PolicySubsystem(path=p_file)
     UnconsciousContainer(clock1, [s1, p1])
     s1.ingest(
         "等下别在群里说话，有事私聊",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -572,13 +572,13 @@ def test_policy_persistence_across_restart_and_extended_cooling_window(tmp_path:
 
     # Container 2: fresh restart (clock back at 0, like LabSession START_SIM_MS) with default 1150ms gate.
     clock2 = VirtualClock(0)
-    s2 = SensorySubsystem()
+    s2 = TextSensorySubsystem()
     backend2 = _ScriptedBackend([
         '<thought>群里聊聊。</thought><volition channel="im_qq_g897265756">群里插句话</volition>',
         "<thought>被准则拦住了，先沉默。</thought>",
         '<thought>私聊打个招呼。</thought><volition channel="im_qq">私聊正常回复</volition>',
     ])
-    cons2 = ConsciousnessSubsystem(backend2, startup_latency_ms=0)
+    cons2 = ReasoningSubsystem(backend2, startup_latency_ms=0)
     p2 = PolicySubsystem(path=p_file)
     action2 = ActionSubsystem()
     c2 = UnconsciousContainer(clock2, [s2, cons2, p2, action2])
@@ -591,7 +591,7 @@ def test_policy_persistence_across_restart_and_extended_cooling_window(tmp_path:
     # Group speech volition must be intercepted by the restored policy inside the brake window.
     s2.ingest(
         "大家晚上好",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={"platform": "qq", "channel_scope": "group", "sender_name": "群友", "sender_role": "member", "mentioned_self": True},
     )
@@ -604,7 +604,7 @@ def test_policy_persistence_across_restart_and_extended_cooling_window(tmp_path:
     clock2.advance_to(t_priv)
     s2.ingest(
         "hello",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -620,7 +620,7 @@ def test_policy_persistence_across_restart_and_extended_cooling_window(tmp_path:
     clock2.advance_to(150_000)
     s2.ingest(
         "现在可以在群里说话了",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )
@@ -634,12 +634,12 @@ def test_policy_persistence_across_restart_and_extended_cooling_window(tmp_path:
 
     # Container 4: forward clock far beyond 6h tau_kappa -> expired rule is NOT restored.
     clock4 = VirtualClock(0)
-    s4 = SensorySubsystem()
+    s4 = TextSensorySubsystem()
     p4 = PolicySubsystem(path=p_file)
     UnconsciousContainer(clock4, [s4, p4])
     s4.ingest(
         "等下别在群里说话",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq",
         extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
     )

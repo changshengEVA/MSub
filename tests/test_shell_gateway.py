@@ -12,17 +12,16 @@ from msub.lab import LabServer, LabSession
 from msub.subsystems import (
     ActionSubsystem,
     AuditorySensorySubsystem,
-    ConsciousnessSubsystem,
+    ReasoningSubsystem,
     DriveSubsystem,
     IntentionSubsystem,
     KeywordMemoryStore,
     MemorySubsystem,
     RecordingBackend,
-    SensorySubsystem,
     TextSensorySubsystem,
     VisualSensorySubsystem,
 )
-from msub.subsystems.consciousness import (
+from msub.subsystems.reasoning import (
     SYSTEM_PROMPT,
     ClauseParser,
     build_system_prompt,
@@ -52,22 +51,21 @@ async def _http_get_json(port: int, path: str) -> dict:
 
 
 def test_eight_peer_subsystems_and_sensory_modalities(tmp_path: Path) -> None:
-    assert SensorySubsystem is TextSensorySubsystem
-
     async def _run() -> None:
         session = await LabSession.create(LabConfig(), backend="template", memory="keyword", data_dir=tmp_path)
         try:
             names = [s.name for s in session.container.subsystems]
             assert len(names) == 9
-            assert "sensory" in names
+            assert "sensory_text" in names
+            assert "reasoning" in names
             assert "sensory_vision" in names
             assert "sensory_audio" in names
             assert "policy" in names
-            assert isinstance(session.sensory, TextSensorySubsystem)
+            assert isinstance(session.text_sensory, TextSensorySubsystem)
             assert isinstance(session.visual_sensory, VisualSensorySubsystem)
             assert isinstance(session.auditory_sensory, AuditorySensorySubsystem)
 
-            e_txt = session.sensory.ingest("你好", channel="dialog", origin="im_qq")
+            e_txt = session.text_sensory.ingest("你好", stimulus_kind="dialog", origin="im_qq")
             e_vis = session.visual_sensory.ingest("用户举起了咖啡杯", origin="avatar_desktop")
             e_aud = session.auditory_sensory.ingest("等一下", origin="avatar_desktop", emotion_hint="urgent")
 
@@ -93,8 +91,8 @@ def test_text_sensory_percept_coalescing_before_ignition() -> None:
         params=ValveParams(u_floor=0.95, beta=0.20, theta_max=0.95),
     )
 
-    e1 = sensory.ingest("第一句", channel="dialog", origin="im_qq", percept_id="msg-1", coalesce=True, u0=0.50)
-    e2 = sensory.ingest("第一句 补充内容", channel="dialog", origin="im_qq", percept_id="msg-1", coalesce=True, u0=0.60)
+    e1 = sensory.ingest("第一句", stimulus_kind="dialog", origin="im_qq", percept_id="msg-1", coalesce=True, u0=0.50)
+    e2 = sensory.ingest("第一句 补充内容", stimulus_kind="dialog", origin="im_qq", percept_id="msg-1", coalesce=True, u0=0.60)
     assert e1.signal_id == e2.signal_id
     assert e2.payload["text"] == "第一句 补充内容"
     assert e2.u0 == 0.60
@@ -128,12 +126,12 @@ def test_clause_parser_and_context_pruner_channel_transparency() -> None:
     visual = VisualSensorySubsystem()
     audio = AuditorySensorySubsystem()
     rec = RecordingBackend(chunks=['<volition channel="im_qq">收到QQ</volition>'])
-    cons = ConsciousnessSubsystem(rec, available_channels={"im_qq": "QQ 私聊"})
+    cons = ReasoningSubsystem(rec, available_channels={"im_qq": "QQ 私聊"})
     act = ActionSubsystem()
     UnconsciousContainer(clock, [sensory, visual, audio, cons, act])
 
     visual.ingest("屏幕出现报错弹窗", origin="avatar_desktop", u0=0.60, p0=0.80)
-    sensory.ingest("在吗？", channel="dialog", origin="im_qq", u0=0.90)
+    sensory.ingest("在吗？", stimulus_kind="dialog", origin="im_qq", u0=0.90)
     clock.advance_to(1600)
 
     assert rec.requests
@@ -157,7 +155,7 @@ def test_nocturnal_drive_proactive_message_not_blocked(tmp_path: Path) -> None:
         rec = RecordingBackend(
             chunks=['<volition channel="im_qq" emotion="warm">半夜想到明天面试，记得早点睡</volition>']
         )
-        session.consciousness._backend = rec
+        session.reasoning._backend = rec
         gateway = ShellGateway(session)
         try:
             class _FakeConn:
@@ -220,7 +218,7 @@ def test_offline_and_missing_channel_obstacle_feedback_with_loop_guard(tmp_path:
                     yield "<volition>漏写通道的回复</volition>"
 
         backend = _ScriptedBackend()
-        session.consciousness._backend = backend
+        session.reasoning._backend = backend
         gateway = ShellGateway(session)
         try:
             class _FakeConn:
@@ -238,13 +236,13 @@ def test_offline_and_missing_channel_obstacle_feedback_with_loop_guard(tmp_path:
             gateway._clients[cli.shell_id] = cli
             gateway._handle_message(cli, {"type": "register", "channel": "im_qq", "description": "QQ"})
 
-            session.sensory.ingest("帮我发消息给TG", channel="dialog", origin="im_qq")
+            session.text_sensory.ingest("帮我发消息给TG", stimulus_kind="dialog", origin="im_qq")
             deadline = asyncio.get_running_loop().time() + 3.0
             while asyncio.get_running_loop().time() < deadline:
                 if backend.calls >= 2 and any(
                     r.event_type == "SIGNAL_EMITTED"
                     and isinstance(r.data.get("payload"), dict)
-                    and r.data["payload"].get("channel") == "system"
+                    and r.data["payload"].get("stimulus_kind") == "system"
                     for r in session.trace.records
                 ):
                     break
@@ -259,7 +257,7 @@ def test_offline_and_missing_channel_obstacle_feedback_with_loop_guard(tmp_path:
                 for r in session.trace.records
                 if r.event_type == "SIGNAL_EMITTED"
                 and isinstance(r.data.get("payload"), dict)
-                and r.data["payload"].get("channel") == "system"
+                and r.data["payload"].get("stimulus_kind") == "system"
             ]
             assert len(sys_msgs) == 1
             assert "im_tg" in sys_msgs[0].data["payload"]["text"]
@@ -274,11 +272,11 @@ def test_offline_and_missing_channel_obstacle_feedback_with_loop_guard(tmp_path:
 def test_action_in_flight_speech_copy_hold_and_interrupt() -> None:
     clock = VirtualClock(start_ms=0)
     sensory = TextSensorySubsystem()
-    cons = ConsciousnessSubsystem(RecordingBackend(chunks=['<volition channel="avatar_desktop">上午去东门，下午去看展</volition>']))
+    cons = ReasoningSubsystem(RecordingBackend(chunks=['<volition channel="avatar_desktop">上午去东门，下午去看展</volition>']))
     act = ActionSubsystem()
     UnconsciousContainer(clock, [sensory, cons, act])
 
-    sensory.ingest("今天怎么安排？", channel="dialog", origin="avatar_desktop")
+    sensory.ingest("今天怎么安排？", stimulus_kind="dialog", origin="avatar_desktop")
     # At +800ms the speech volition is still inside its extended two-stage cooling-off window.
     clock.advance_to(800)
     assert len(act.outputs) == 0

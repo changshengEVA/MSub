@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 import threading
 from typing import Any
@@ -16,7 +17,7 @@ from msub.chat.bridge import (
 )
 from msub.lab import LabServer, LabSession
 from msub.profiles import ProfileManager, discover_running_brain
-from msub.shells import GatewayShellClient, OneBotQQShell
+from msub.shells import GatewayShellClient, GmailShell, OneBotQQShell
 
 _CHAT_HTML_PATH = Path(__file__).resolve().parent / "chat.html"
 
@@ -69,6 +70,21 @@ def _probe_online_channels(lab_url: str, timeout: float = 0.8) -> dict[str, str]
         return {}
 
 
+def _probe_online_sensors(lab_url: str, timeout: float = 0.8) -> dict[str, str]:
+    import json
+    from urllib.request import ProxyHandler, build_opener
+
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(f"{lab_url.rstrip('/')}/api/shells", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        shells = data.get("shells") if isinstance(data, dict) else None
+        sensors = shells.get("sensors") if isinstance(shells, dict) else None
+        return dict(sensors) if isinstance(sensors, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _probe_profiles_enabled(lab_url: str, timeout: float = 0.8) -> bool:
     import json
     from urllib.request import ProxyHandler, build_opener
@@ -106,6 +122,7 @@ class BackgroundChatRuntime:
         attach_mode: str = "auto",
         gateway_url: str | None = None,
         enable_qq: bool = False,
+        enable_mail: bool = False,
     ) -> None:
         self._config = config
         self._auto_backend = backend == "auto"
@@ -126,6 +143,7 @@ class BackgroundChatRuntime:
         self._attach_mode = str(attach_mode or "auto").strip().lower()
         self._requested_gateway_url = str(gateway_url).strip() if gateway_url else None
         self._enable_qq = bool(enable_qq)
+        self._enable_mail = bool(enable_mail)
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -140,6 +158,7 @@ class BackgroundChatRuntime:
         self.lab_url: str | None = None
         self.shell_client: GatewayShellClient | None = None
         self.qq_shell: OneBotQQShell | None = None
+        self.mail_shell: GmailShell | None = None
         self.remote: _RemoteBrainMirror | None = None
         self.bridge: DesktopChatBridge | None = None
 
@@ -222,6 +241,7 @@ class BackgroundChatRuntime:
         self._stop_event = stop_event
         shell_task: asyncio.Task[None] | None = None
         qq_task: asyncio.Task[None] | None = None
+        mail_task: asyncio.Task[None] | None = None
 
         attach_target: tuple[str, str] | None = None
         if self._requested_gateway_url or self._attach_mode == "attach_only":
@@ -370,11 +390,34 @@ class BackgroundChatRuntime:
                 self.qq_shell = qq_shell
                 qq_task = asyncio.create_task(qq_shell.run_forever())
 
+        if self._enable_mail and self._gateway_url:
+            mcfg = self._config.mail
+            online_sensors = (
+                await asyncio.to_thread(_probe_online_sensors, self.lab_url)
+                if (self._attached and self.lab_url)
+                else (self.server.gateway.online_sensors if self.server is not None else {})
+            )
+            if mcfg.sensor_id not in online_sensors:
+                mail_shell = GmailShell(
+                    self._config,
+                    mail_config=replace(mcfg, gateway_url=self._gateway_url),
+                    data_dir=self._data_dir,
+                    shared_gmail_dir=self._shared_gmail_dir,
+                )
+                self.mail_shell = mail_shell
+                mail_task = asyncio.create_task(mail_shell.run_forever())
+
         self._ready.set()
 
         try:
             await stop_event.wait()
         finally:
+            if self.mail_shell is not None:
+                self.mail_shell.stop()
+                self.mail_shell = None
+            if mail_task is not None:
+                mail_task.cancel()
+                await asyncio.gather(mail_task, return_exceptions=True)
             if self.qq_shell is not None:
                 self.qq_shell.stop()
                 self.qq_shell = None
@@ -661,6 +704,7 @@ def run_desktop_chat(
     attach_mode: str = "auto",
     gateway_url: str | None = None,
     enable_qq: bool = False,
+    enable_mail: bool = False,
 ) -> int:
     """Launch the standalone desktop chat window as a thin shell (auto-attaching or hosting)."""
     runtime = BackgroundChatRuntime(
@@ -681,6 +725,7 @@ def run_desktop_chat(
         attach_mode=attach_mode,
         gateway_url=gateway_url,
         enable_qq=enable_qq,
+        enable_mail=enable_mail,
     )
     bridge = runtime.start()
     try:
@@ -693,6 +738,8 @@ def run_desktop_chat(
             line += f"  lab={runtime.lab_url}"
         if runtime.qq_shell is not None:
             line += "  qq=on"
+        if runtime.mail_shell is not None:
+            line += "  mail=on"
         print(line, flush=True)
 
         try:

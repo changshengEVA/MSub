@@ -4,14 +4,29 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Sequence
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 import sys
+import webbrowser
 
-from msub.adapters import LabConfig, QQShellConfig
+from msub.adapters import GmailError, LabConfig, MailShellConfig, QQShellConfig
 from msub.chat import DEFAULT_CHAT_CHANNEL, run_desktop_chat
+from msub.diagnostics import (
+    format_duration,
+    format_sim_time,
+    format_wall_time,
+    list_diagnostic_sources,
+    load_trace_jsonl,
+    resolve_clip_window,
+    save_clip_bundle,
+    slice_to_track,
+    slice_trace,
+)
 from msub.lab import LabServer, LabSession
+from msub.lab.tracks import save_user_track
 from msub.profiles import ProfileInUseError, ProfileManager, discover_running_brain
-from msub.shells import CliShell, OneBotQQShell
+from msub.shells import CliShell, GmailShell, OneBotQQShell
 
 
 def _pick_env_arg(args: argparse.Namespace) -> str:
@@ -144,7 +159,7 @@ def _handle_env_command(args: argparse.Namespace) -> int:
                 print("-" * 40)
                 print(text)
             else:
-                print("（当前未设置独立人格提示词，使用默认中性意识流；可直接编辑该路径或用 --set / --file 设置）")
+                print("（当前未设置独立人格提示词，使用默认中性推理流；可直接编辑该路径或用 --set / --file 设置）")
             return 0
 
         print(f"未知 env 子命令：{action}", file=sys.stderr)
@@ -188,7 +203,7 @@ async def _run_lab(args: argparse.Namespace) -> int:
     print(
         f"  外壳网关：  {ws_url}\n"
         f"{profile_line}"
-        f"  意识流后端：{session.state_snapshot()['backend_label']}\n"
+        f"  推理流后端：{session.state_snapshot()['backend_label']}\n"
         f"  记忆后端：  {session.state_snapshot()['memory_label']}",
         flush=True,
     )
@@ -249,7 +264,7 @@ async def _run_serve(args: argparse.Namespace) -> int:
         f"  Shell Gateway: {ws_url}\n"
         f"  观测实验台：   {url}\n"
         f"{profile_line}"
-        f"  意识流后端：   {session.state_snapshot()['backend_label']}\n"
+        f"  推理流后端：   {session.state_snapshot()['backend_label']}\n"
         f"  记忆后端：     {session.state_snapshot()['memory_label']}",
         flush=True,
     )
@@ -273,11 +288,35 @@ async def _run_serve(args: argparse.Namespace) -> int:
             flush=True,
         )
         qq_task = asyncio.create_task(qq_shell.run_forever())
+    mail_task: asyncio.Task[None] | None = None
+    mail_shell: GmailShell | None = None
+    if getattr(args, "mail", False):
+        mail_data_dir = Path(args.data_dir) if args.data_dir else info.path
+        mail_shared_dir = None if args.data_dir else pm.shared_gmail_dir  # type: ignore[union-attr]
+        mail_cfg = replace(cfg.mail, gateway_url=ws_url)
+        mail_shell = GmailShell(
+            cfg,
+            mail_config=mail_cfg,
+            data_dir=mail_data_dir,
+            shared_gmail_dir=mail_shared_dir,
+        )
+        print(
+            f"  邮件感知壳：   {mail_cfg.sensor_id}"
+            f"（间隔 {mail_cfg.poll_interval_s:g}s–{mail_cfg.idle_max_interval_s:g}s，"
+            f"发送={'开启' if mail_cfg.allow_send else '仅草稿'}）",
+            flush=True,
+        )
+        mail_task = asyncio.create_task(mail_shell.run_forever())
     try:
         await server.serve_forever()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        if mail_shell is not None:
+            mail_shell.stop()
+        if mail_task is not None:
+            mail_task.cancel()
+            await asyncio.gather(mail_task, return_exceptions=True)
         if qq_shell is not None:
             qq_shell.stop()
         if qq_task is not None:
@@ -341,6 +380,78 @@ async def _run_shell_qq(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _run_shell_mail(args: argparse.Namespace) -> int:
+    shared_gmail_dir: Path | None = None
+    if args.data_dir:
+        target_dir = Path(args.data_dir)
+        cfg = LabConfig.load(args.env, profile_dir=target_dir)
+        profile_label = str(target_dir)
+    else:
+        pm = ProfileManager(args.data_root)
+        info = pm.resolve_for_chat(args.env_name)
+        target_dir = info.path
+        shared_gmail_dir = pm.shared_gmail_dir
+        cfg = LabConfig.load(args.env, profile_dir=target_dir)
+        profile_label = f"{info.name} ({target_dir})"
+
+    base = cfg.mail
+    if args.gateway:
+        gw_url = str(args.gateway).strip()
+    else:
+        found = discover_running_brain(target_dir)
+        gw_url = str(found["gateway_url"]) if found is not None else str(base.gateway_url).strip()
+
+    sensor_id = str(args.sensor_id or base.sensor_id).strip().lower() or "mail_gmail"
+    poll_s = base.poll_interval_s if args.poll_interval is None else max(5.0, min(3600.0, float(args.poll_interval)))
+    idle_max_s = max(poll_s, base.idle_max_interval_s)
+    vip_senders = base.vip_senders
+    if args.vip_senders is not None:
+        import re as _re
+
+        vip_senders = tuple(
+            tok.strip().lower()
+            for tok in _re.split(r"[\s,，]+", str(args.vip_senders).strip())
+            if tok.strip()
+        )
+    ignore_promotions = False if args.include_promotions else base.ignore_promotions
+    startup_summary = False if args.no_startup_summary else base.startup_summary
+
+    mail_cfg = MailShellConfig(
+        poll_interval_s=poll_s,
+        idle_max_interval_s=idle_max_s,
+        sensor_id=sensor_id,
+        gateway_url=gw_url,
+        vip_senders=vip_senders,
+        ignore_promotions=ignore_promotions,
+        startup_summary=startup_summary,
+        max_individual_burst=base.max_individual_burst,
+        max_pulses_per_min=base.max_pulses_per_min,
+        allow_send=base.allow_send,
+    )
+    shell = GmailShell(
+        cfg,
+        mail_config=mail_cfg,
+        data_dir=target_dir,
+        shared_gmail_dir=shared_gmail_dir,
+    )
+    print(
+        f"MSub Gmail 实时感知外设壳已启动\n"
+        f"  存档配置：  {profile_label}\n"
+        f"  大脑网关：  {mail_cfg.gateway_url}\n"
+        f"  感知源ID：  {mail_cfg.sensor_id}（轮询 {mail_cfg.poll_interval_s:g}s–{mail_cfg.idle_max_interval_s:g}s，"
+        f"过滤推广={'是' if mail_cfg.ignore_promotions else '否'}）\n"
+        f"  游标文件：  {shell.cursor_path}",
+        flush=True,
+    )
+    try:
+        await shell.run_forever()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await shell.close()
+    return 0
+
+
 async def _run_shell_cli(args: argparse.Namespace) -> int:
     shell = CliShell(
         args.gateway,
@@ -354,6 +465,171 @@ async def _run_shell_cli(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_diag_target(args: argparse.Namespace) -> tuple[Path, str]:
+    if getattr(args, "data_dir", None):
+        target = Path(args.data_dir)
+        return target, target.name
+    pm = ProfileManager(args.data_root)
+    info = pm.resolve_for_chat(args.env_name)
+    return info.path, info.name
+
+
+def _handle_trace_list(args: argparse.Namespace) -> int:
+    target_dir, label = _resolve_diag_target(args)
+    sources = list_diagnostic_sources(target_dir)
+    print(f"诊断数据目录：{label} ({target_dir})")
+    print("=== 会话流水 (sessions) ===")
+    if not sources["sessions"]:
+        print("  （暂无会话记录）")
+    else:
+        for s in sources["sessions"]:
+            wall = (
+                f"{format_wall_time(s['wall_start_ms'])} ~ {format_wall_time(s['wall_end_ms'], with_date=False)}"
+                if s.get("wall_start_ms") is not None
+                else "无墙钟"
+            )
+            diag_flag = "白盒" if s.get("has_diag") else "基础"
+            print(
+                f"  {s['id']:<14}  记录={s['record_count']:<5}  广播={s['broadcast_count']:<4}  "
+                f"时长={format_duration(s['duration_ms']):<8}  [{diag_flag}]  {wall}"
+            )
+    print("=== 已保存切片 (clips) ===")
+    if not sources["clips"]:
+        print("  （暂无诊断切片）")
+    else:
+        for c in sources["clips"]:
+            anom = c.get("anomaly_count", "-")
+            print(
+                f"  {c['id']:<28}  记录={c['record_count']:<5}  广播={c['broadcast_count']:<4}  "
+                f"异常={anom:<3}  时长={format_duration(c['duration_ms'])}"
+            )
+    return 0
+
+
+def _handle_trace_clip(args: argparse.Namespace) -> int:
+    target_dir, prof_label = _resolve_diag_target(args)
+    explicit_file = getattr(args, "file", None)
+    session_id = ""
+    if explicit_file:
+        src_path = Path(explicit_file)
+        if not src_path.is_file():
+            print(f"错误：找不到 trace 文件 {src_path}", file=sys.stderr)
+            return 1
+        session_id = src_path.stem
+    else:
+        sources = list_diagnostic_sources(target_dir)
+        sessions = sources["sessions"]
+        if not sessions:
+            print(f"错误：目录 {target_dir / 'sessions'} 下没有可截取的会话 .jsonl 文件", file=sys.stderr)
+            return 1
+        req_sid = str(getattr(args, "session", None) or "latest").strip()
+        picked = None
+        if req_sid.lower() == "latest":
+            picked = sessions[0]
+        else:
+            for item in sessions:
+                if item["id"] == req_sid or item["id"].startswith(req_sid):
+                    picked = item
+                    break
+        if picked is None:
+            print(f"错误：未找到会话 '{req_sid}'（可用 msub trace list 查看）", file=sys.stderr)
+            return 1
+        src_path = Path(picked["path"])
+        session_id = str(picked["id"])
+
+    records = load_trace_jsonl(src_path)
+    if not records:
+        print(f"错误：trace 文件为空：{src_path}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "clip_all", False):
+        times = [r.timestamp_ms for r in records]
+        start_ms, end_ms = min(times), max(times)
+    else:
+        start_ms, end_ms = resolve_clip_window(
+            records,
+            start_spec=getattr(args, "from_spec", None),
+            end_spec=getattr(args, "to_spec", None),
+            last_spec=getattr(args, "last", None),
+            wall_start_spec=getattr(args, "wall_from", None),
+            wall_end_spec=getattr(args, "wall_to", None),
+            default_last_ms=300_000,
+        )
+
+    out_arg = getattr(args, "out", None)
+    if out_arg:
+        out_dir = Path(out_arg)
+    else:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        sid6 = (session_id or "trace")[:6]
+        out_dir = target_dir / "clips" / f"clip-{stamp}-{sid6}"
+
+    manifest = save_clip_bundle(
+        records,
+        out_dir,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        session_id=session_id,
+        profile_name=prof_label,
+    )
+
+    saved_track_id: str | None = None
+    save_track_arg = getattr(args, "save_track", None)
+    if save_track_arg is not None:
+        clip = slice_trace(records, start_ms, end_ms, session_id=session_id, profile_name=prof_label)
+        track_obj = slice_to_track(clip)
+        raw_tid = None if save_track_arg == "auto" else str(save_track_arg).strip()
+        saved_track_id = save_user_track(target_dir / "tracks", raw_tid, track_obj)
+
+    print(f"已生成诊断切片：{manifest['clip_id']}")
+    print(
+        f"  来源会话：  {session_id} ({src_path})\n"
+        f"  模拟时间窗：{format_sim_time(manifest['start_ms'])} ~ {format_sim_time(manifest['end_ms'])}"
+        f"（{format_duration(manifest['duration_ms'])}）"
+    )
+    if manifest.get("wall_start_ms") is not None:
+        print(
+            f"  真实时间窗：{format_wall_time(manifest['wall_start_ms'])} ~ "
+            f"{format_wall_time(manifest['wall_end_ms'], with_date=False)}"
+        )
+    print(
+        f"  统计：      记录={manifest['record_count']}  基线={manifest['baseline_count']}  "
+        f"广播={manifest['broadcast_count']}  异常线索={manifest['anomaly_count']}"
+    )
+    for k, fpath in manifest["files"].items():
+        print(f"  {k:<12}: {fpath}")
+    if saved_track_id is not None:
+        print(f"  repro_track : 已写入实验轨道库 -> {saved_track_id}")
+
+    if getattr(args, "open_report", False):
+        html_path = Path(manifest["files"]["report_html"]).resolve()
+        webbrowser.open(html_path.as_uri())
+    return 0
+
+
+def _add_clip_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-n", "--env-name", default=None, help="目标存档环境名（默认当前 activate 档）")
+    p.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
+    p.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
+    p.add_argument("-s", "--session", default="latest", help="会话 ID 或前缀（默认 latest 最新会话）")
+    p.add_argument("-f", "--file", default=None, help="显式指定任意 .jsonl trace 文件路径")
+    p.add_argument("--last", default=None, help="截取末尾时长（如 90s、3m、15m、1h；无其他范围参数时默认 5m）")
+    p.add_argument("--all", dest="clip_all", action="store_true", help="截取整场会话")
+    p.add_argument("--from", dest="from_spec", default=None, help="模拟起点时间（ms 整数、+30s、HH:MM:SS、Day N HH:MM:SS）")
+    p.add_argument("--to", dest="to_spec", default=None, help="模拟终点时间")
+    p.add_argument("--wall-from", default=None, help="真实挂钟起点时间（如 11:35 或 2026-12-29 11:35:00）")
+    p.add_argument("--wall-to", default=None, help="真实挂钟终点时间")
+    p.add_argument("-o", "--out", default=None, help="输出切片目录（默认 <env>/clips/clip-时间戳-sid）")
+    p.add_argument(
+        "--save-track",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="同时将外部输入保存为实验台可复现轨道（可选指定轨道 ID）",
+    )
+    p.add_argument("--open", dest="open_report", action="store_true", help="生成后自动用默认浏览器打开 report.html")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="msub", description="MSub (MindSubstrata) runtime CLI")
     sub = parser.add_subparsers(dest="command")
@@ -361,7 +637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_lab = sub.add_parser("lab", help="启动本地 Web 实验台（实时观测 Python 内核）")
     p_lab.add_argument("--host", default="127.0.0.1", help="绑定地址（默认 127.0.0.1）")
     p_lab.add_argument("--port", type=int, default=8765, help="端口（默认 8765）")
-    p_lab.add_argument("--backend", choices=["template", "llm"], default="template", help="意识流后端")
+    p_lab.add_argument("--backend", choices=["template", "llm"], default="template", help="推理流后端")
     p_lab.add_argument("--memory", choices=["embedding", "keyword"], default=None, help="记忆后端（默认自动选择）")
     p_lab.add_argument("--env", default=".env", help=".env 配置文件路径")
     p_lab.add_argument("-n", "--env-name", default=None, help="指定运行的存档环境名（默认 lab 沙盒档）")
@@ -371,7 +647,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", aliases=["gateway"], help="启动常驻大脑守护进程与 Shell Gateway (WebSocket)")
     p_serve.add_argument("--host", default="127.0.0.1", help="绑定地址（默认 127.0.0.1）")
     p_serve.add_argument("--port", type=int, default=8765, help="端口（默认 8765）")
-    p_serve.add_argument("--backend", choices=["auto", "llm", "template"], default="auto", help="意识流后端（默认 auto）")
+    p_serve.add_argument("--backend", choices=["auto", "llm", "template"], default="auto", help="推理流后端（默认 auto）")
     p_serve.add_argument("--memory", choices=["embedding", "keyword"], default=None, help="记忆后端（默认自动选择）")
     p_serve.add_argument("--env", default=".env", help=".env 配置文件路径")
     p_serve.add_argument("-n", "--env-name", default=None, help="指定运行的存档环境名（默认当前 activate 档，初始 main）")
@@ -379,6 +655,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_serve.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
     p_serve.add_argument("--random-env", action="store_true", help="启用随机环境事件（常驻模式默认关闭）")
     p_serve.add_argument("--qq", action="store_true", help="同时在同进程内启动 QQ 外设壳并接入本地 Shell Gateway")
+    p_serve.add_argument("--mail", action="store_true", help="同时在同进程内启动 Gmail 新邮件实时感知外设壳")
     p_serve.add_argument("--chat", action="store_true", help="同时打开本地桌面聊天窗外设壳 (chat_desktop)")
     p_serve.add_argument("--chat-channel", default=DEFAULT_CHAT_CHANNEL, help="桌面聊天窗注册通道名（默认 chat_desktop）")
 
@@ -397,6 +674,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_shell_qq.add_argument("--channel", default=None, help="主通道名（默认 im_qq）")
     p_shell_qq.add_argument("--allow-any-private", action="store_true", help="临时允许任意私聊（仅调试用，默认关闭）")
 
+    p_shell_mail = shell_sub.add_parser("mail", aliases=["gmail"], help="启动 Gmail 新邮件实时感知外设壳")
+    p_shell_mail.add_argument("--env", default=".env", help="全局 .env 配置文件路径")
+    p_shell_mail.add_argument("-n", "--env-name", default=None, help="读取哪一档的 .env 覆盖（默认当前 activate 档）")
+    p_shell_mail.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
+    p_shell_mail.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
+    p_shell_mail.add_argument("--gateway", default=None, help="覆盖大脑 Shell Gateway URL")
+    p_shell_mail.add_argument("--sensor-id", default=None, help="感知源标识（默认 mail_gmail）")
+    p_shell_mail.add_argument("--poll-interval", type=float, default=None, help="覆盖基础轮询间隔（秒，默认 25）")
+    p_shell_mail.add_argument("--vip-senders", default=None, help="重要发件人邮箱或 @域名（逗号分隔）")
+    p_shell_mail.add_argument("--include-promotions", action="store_true", help="不过滤促销/订阅邮件")
+    p_shell_mail.add_argument("--no-startup-summary", action="store_true", help="冷启动时不发送未读态势摘要")
+
     p_shell_cli = shell_sub.add_parser("cli", help="启动本地终端交互调试壳")
     p_shell_cli.add_argument("--gateway", default="ws://127.0.0.1:8765/ws/shell", help="大脑 Shell Gateway URL")
     p_shell_cli.add_argument("--channel", default="cli_local", help="注册的通道名（默认 cli_local）")
@@ -411,7 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_shell_chat.add_argument("--channel", default=DEFAULT_CHAT_CHANNEL, help="注册的通道名（默认 chat_desktop）")
 
     p_chat = sub.add_parser("chat", help="启动独立桌面聊天窗口（默认作为 chat_desktop 壳自动附着已有大脑）")
-    p_chat.add_argument("--backend", choices=["auto", "llm", "template"], default="auto", help="意识流后端（默认 auto）")
+    p_chat.add_argument("--backend", choices=["auto", "llm", "template"], default="auto", help="推理流后端（默认 auto）")
     p_chat.add_argument("--memory", choices=["embedding", "keyword"], default=None, help="记忆后端（默认自动选择）")
     p_chat.add_argument("--env", default=".env", help=".env 配置文件路径")
     p_chat.add_argument("-n", "--env-name", default=None, help="指定运行的存档环境名（默认使用当前 activate 的档，初始为 main）")
@@ -422,6 +711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_chat.add_argument("--no-lab", action="store_true", help="不启动后台 Web 实验台")
     p_chat.add_argument("--random-env", action="store_true", help="启用随机环境事件（聊天模式默认关闭）")
     p_chat.add_argument("--qq", action="store_true", help="若网关上尚未挂载 QQ 壳，则顺带启动 QQ 外设壳")
+    p_chat.add_argument("--mail", action="store_true", help="若网关上尚未挂载邮件感知壳，则顺带启动 Gmail 实时感知壳")
     p_chat.add_argument("--attach", action="store_true", help="仅附着已运行的常驻大脑（找不到则报错退出）")
     p_chat.add_argument("--gateway", default=None, help="显式指定要附着的大脑 Shell Gateway URL")
     p_chat.add_argument("--channel", default=DEFAULT_CHAT_CHANNEL, help="注册的通道名（默认 chat_desktop）")
@@ -471,9 +761,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_envs = sub.add_parser("envs", help="env list 的快捷别名")
     p_envs.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
 
+    p_trace = sub.add_parser("trace", help="查看会话流水与截取诊断切片（动力学图 + 白盒因果报告）")
+    trace_sub = p_trace.add_subparsers(dest="trace_action")
+
+    p_trace_list = trace_sub.add_parser("list", aliases=["ls"], help="列出历史会话与已保存诊断切片")
+    p_trace_list.add_argument("-n", "--env-name", default=None, help="目标存档环境名（默认当前 activate 档）")
+    p_trace_list.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
+    p_trace_list.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
+
+    p_trace_clip = trace_sub.add_parser("clip", help="截取指定时间段并导出 dynamics.svg / report.html / clip.jsonl")
+    _add_clip_arguments(p_trace_clip)
+
+    p_clip = sub.add_parser("clip", help="trace clip 的快捷别名：截取智能体时间段数据图像与行为报告")
+    _add_clip_arguments(p_clip)
+
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(["lab"])
+    if args.command == "clip":
+        try:
+            return _handle_trace_clip(args)
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
+    if args.command == "trace":
+        action = getattr(args, "trace_action", None) or "list"
+        try:
+            if action in ("list", "ls"):
+                return _handle_trace_list(args)
+            if action == "clip":
+                return _handle_trace_clip(args)
+            print(f"未知 trace 子命令：{action}", file=sys.stderr)
+            return 2
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
     if args.command == "envs":
         args.env_action = "list"
         return _handle_env_command(args)
@@ -509,6 +831,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         channel=args.chat_channel,
                         attach_mode="host_only",
                         enable_qq=bool(args.qq),
+                        enable_mail=bool(args.mail),
                     )
                 pm = ProfileManager(args.data_root)
                 info = pm.resolve_for_chat(args.env_name)
@@ -530,9 +853,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     channel=args.chat_channel,
                     attach_mode="host_only",
                     enable_qq=bool(args.qq),
+                    enable_mail=bool(args.mail),
                 )
             return asyncio.run(_run_serve(args))
-        except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, OSError) as exc:
+        except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, GmailError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 1
         except KeyboardInterrupt:
@@ -541,6 +865,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             if args.shell_kind == "qq":
                 return asyncio.run(_run_shell_qq(args))
+            if args.shell_kind in ("mail", "gmail"):
+                return asyncio.run(_run_shell_mail(args))
             if args.shell_kind == "cli":
                 return asyncio.run(_run_shell_cli(args))
             if args.shell_kind == "chat":
@@ -567,9 +893,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     attach_mode="attach_only",
                     gateway_url=args.gateway,
                 )
-            print("错误：请指定外设壳类型（qq、chat 或 cli）", file=sys.stderr)
+            print("错误：请指定外设壳类型（qq、mail、chat 或 cli）", file=sys.stderr)
             return 2
-        except (ValueError, FileNotFoundError, ConnectionError, OSError) as exc:
+        except (ValueError, FileNotFoundError, ConnectionError, GmailError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 1
         except KeyboardInterrupt:
@@ -593,6 +919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     attach_mode=mode,
                     gateway_url=args.gateway,
                     enable_qq=bool(args.qq),
+                    enable_mail=bool(args.mail),
                 )
             pm = ProfileManager(args.data_root)
             info = pm.resolve_for_chat(args.env_name)
@@ -615,8 +942,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 attach_mode=mode,
                 gateway_url=args.gateway,
                 enable_qq=bool(args.qq),
+                enable_mail=bool(args.mail),
             )
-        except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, OSError) as exc:
+        except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, GmailError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 1
         except KeyboardInterrupt:

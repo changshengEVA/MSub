@@ -289,8 +289,8 @@ class RuleIntentionExtractor:
             return None
 
         if kind == SignalKind.SENSORY_ONSET:
-            stim_ch = str(payload.get("channel") or "").strip().lower()
-            if stim_ch != "dialog":
+            stim_kind = str(payload.get("stimulus_kind") or "").strip().lower()
+            if stim_kind != "dialog":
                 return None
             # Ignore unaddressed public group messages from non-owners.
             scope = str(payload.get("channel_scope") or "").strip().lower()
@@ -346,7 +346,7 @@ class LLMIntentionExtractor:
         clean = str(text or "").strip()
         if len(clean) < 4 or payload.get("withdrawn") or payload.get("tool"):
             return None
-        if kind == SignalKind.SENSORY_ONSET and str(payload.get("channel") or "").strip().lower() != "dialog":
+        if kind == SignalKind.SENSORY_ONSET and str(payload.get("stimulus_kind") or "").strip().lower() != "dialog":
             return None
         if not _INTENTION_HINT_RE.search(clean):
             return None

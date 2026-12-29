@@ -7,11 +7,11 @@
   const THETA_MAX = DEFAULT_PARAMS.theta_max;
 
   const SUBSYSTEMS = [
-    { key: "sensory",        label: "文字感官", shortLabel: "文字", dark: "#22D3EE", light: "#0891B2" },
+    { key: "sensory_text",   label: "文字感官", shortLabel: "文字", dark: "#22D3EE", light: "#0891B2" },
     { key: "sensory_vision", label: "视觉感官", shortLabel: "视觉", dark: "#38BDF8", light: "#0284C7" },
     { key: "sensory_audio",  label: "听觉感官", shortLabel: "听觉", dark: "#2DD4BF", light: "#0D9488" },
     { key: "memory",         label: "记忆",     shortLabel: "记忆", dark: "#34D399", light: "#059669" },
-    { key: "consciousness",  label: "意识流",   shortLabel: "意识", dark: "#A78BFA", light: "#7C3AED" },
+    { key: "reasoning",      label: "推理流",   shortLabel: "推理", dark: "#A78BFA", light: "#7C3AED" },
     { key: "intention",      label: "临时意图", shortLabel: "意图", dark: "#60A5FA", light: "#2563EB" },
     { key: "policy",         label: "行为准则", shortLabel: "准则", dark: "#F472B6", light: "#DB2777" },
     { key: "drive",          label: "长期倾向", shortLabel: "倾向", dark: "#FBBF24", light: "#D97706" },
@@ -95,6 +95,11 @@
   let selectedLogId = null;
   let selectedLogT = null;
   let pendingLogAutoScroll = false;
+  let rangeInMs = null;
+  let rangeOutMs = null;
+  let isOfflineArchive = false;
+  let offlineRawRecords = null;
+  let offlineLabel = "";
 
   // ---- DOM 引用 ----
   const modeBadge = document.getElementById("mode-badge");
@@ -105,6 +110,20 @@
   const shellsBadgeEl = document.getElementById("shells-badge");
   const lagReadoutEl = document.getElementById("lag-readout");
   const btnLiveTop = document.getElementById("btn-live-top");
+  const btnExitOffline = document.getElementById("btn-exit-offline");
+  const btnHistoryToggle = document.getElementById("btn-history-toggle");
+  const historyPanelEl = document.getElementById("history-panel");
+  const selectHistoryEl = document.getElementById("select-history-source");
+  const btnRefreshHistory = document.getElementById("btn-refresh-history");
+  const btnLoadHistory = document.getElementById("btn-load-history");
+  const inputImportJsonl = document.getElementById("input-import-jsonl");
+  const tlMarkInBtn = document.getElementById("tl-mark-in");
+  const tlMarkOutBtn = document.getElementById("tl-mark-out");
+  const tlRangeLabelEl = document.getElementById("tl-range-label");
+  const tlClearRangeBtn = document.getElementById("tl-clear-range");
+  const tlCaptureClipBtn = document.getElementById("tl-capture-clip");
+  const tlExportPngBtn = document.getElementById("tl-export-png");
+  const tlSliceTrackBtn = document.getElementById("tl-slice-track");
   const btnCinemaToggle = document.getElementById("btn-cinema-toggle");
   const btnHelpToggle = document.getElementById("btn-help-toggle");
   const helpPanelEl = document.getElementById("help-panel");
@@ -482,6 +501,9 @@
     selectedLogId = null;
     selectedLogT = null;
     pendingLogAutoScroll = false;
+    rangeInMs = null;
+    rangeOutMs = null;
+    updateRangeUi();
     setAutoScrollPaused(false);
     isLive = true;
     lastViewLogId = null;
@@ -639,13 +661,13 @@
       div.innerHTML = `${ts}<span class="font-semibold" style="color:${col}">⟡ 广播 #${rec.meta.n}</span> · ${escapeHtml(SYS_MAP[rec.sys]?.label || rec.sys)} · <span class="font-mono tabular-nums">U=${rec.meta.u.toFixed(2)} / Θ=${rec.meta.theta.toFixed(2)}</span>`;
     } else if (rec.type === "thought") {
       div.className += " mind-thought";
-      div.innerHTML = `${ts}<span class="not-italic font-semibold mr-1" style="color:${sysColor("consciousness")}">💭 默念</span><span class="log-body">${escapeHtml(rec.text)}</span><span class="faded-tag hidden ml-1.5 not-italic px-1.5 py-0.5 rounded bg-[var(--content)] border border-[var(--border)] text-[var(--muted-foreground)]">已滑出视野</span>`;
+      div.innerHTML = `${ts}<span class="not-italic font-semibold mr-1" style="color:${sysColor("reasoning")}">💭 默念</span><span class="log-body">${escapeHtml(rec.text)}</span><span class="faded-tag hidden ml-1.5 not-italic px-1.5 py-0.5 rounded bg-[var(--content)] border border-[var(--border)] text-[var(--muted-foreground)]">已滑出视野</span>`;
     } else if (rec.type === "volition") {
       div.className += " mind-volition";
       const targetTag = rec.toolName
         ? `<span class="mind-chip" style="background:${hexToRgba(sysColor("action"), 0.18)};color:${sysColor("action")}">工具:${escapeHtml(rec.toolName)}</span>`
-        : (rec.targetChannel ? `<span class="mind-chip" style="background:${hexToRgba(sysColor("consciousness"), 0.2)};color:${sysColor("consciousness")}">→${escapeHtml(rec.targetChannel)}</span>` : "");
-      div.innerHTML = `${ts}<span class="font-mono mr-1" style="color:${sysColor("consciousness")}">&lt;volition&gt;</span>${targetTag}<span class="log-body">${escapeHtml(rec.text)}</span><span class="faded-tag hidden ml-1.5 font-normal px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">已滑出视野</span>`;
+        : (rec.targetChannel ? `<span class="mind-chip" style="background:${hexToRgba(sysColor("reasoning"), 0.2)};color:${sysColor("reasoning")}">→${escapeHtml(rec.targetChannel)}</span>` : "");
+      div.innerHTML = `${ts}<span class="font-mono mr-1" style="color:${sysColor("reasoning")}">&lt;volition&gt;</span>${targetTag}<span class="log-body">${escapeHtml(rec.text)}</span><span class="faded-tag hidden ml-1.5 font-normal px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">已滑出视野</span>`;
     } else if (rec.type === "veto") {
       div.className += " mind-veto";
       const pCol = sysColor("policy");
@@ -807,7 +829,7 @@
       if (isVolitionBrakeWindow(s, vt)) hasVetoWindow = true;
     }
     const lastB = mirror.lastBroadcastAt(vt);
-    if (lastB && lastB.sys === "consciousness" && vt - lastB.t <= 2400) {
+    if (lastB && lastB.sys === "reasoning" && vt - lastB.t <= 2400) {
       hasRecentConscious = true;
     }
     const isIdleSleep = isLive && mirror.nextWakeMs === null && mirror.nextEventMs === null && (!stats || stats.totalSumPShort <= 0.001) && !hasVetoWindow;
@@ -816,7 +838,7 @@
       physioTextEl.textContent = "VETO WINDOW · 蓄力待发";
     } else if (hasRecentConscious) {
       physioBadgeEl.dataset.state = "stream";
-      physioTextEl.textContent = "STREAMING · 意识流活跃";
+      physioTextEl.textContent = "STREAMING · 推理流活跃";
     } else if (isIdleSleep || (!hasAnyActive && !mirror.nextWakeMs)) {
       physioBadgeEl.dataset.state = "idle";
       physioTextEl.textContent = "IDLE_SLEEP · 零轮询";
@@ -923,7 +945,47 @@
       </div>
       <div class="space-y-0.5 pr-1">
         ${itemsHtml || `<p class="text-[var(--muted-foreground)]">快照为空</p>`}
-      </div>`;
+      </div>${renderFocusDiagnosticsHtml(b)}`;
+  }
+
+  function renderFocusDiagnosticsHtml(b) {
+    if (!mirror || typeof mirror.diagnosticsForBroadcast !== "function") return "";
+    const diag = mirror.diagnosticsForBroadcast(b);
+    const sections = [];
+
+    if (diag.memoryRetrievals.length > 0) {
+      const mHtml = diag.memoryRetrievals.map((md) => {
+        const cands = (Array.isArray(md.top_candidates) ? md.top_candidates : []).slice(0, 4).map((c) => {
+          const rs = c.reject_reason ? escapeHtml(String(c.reject_reason)) : "通过";
+          return `<li class="truncate"><span class="font-mono">${escapeHtml(String(c.entry_id || ""))}</span> score=${c.score} [${rs}] ${escapeHtml(truncate(String(c.text || ""), 36))}</li>`;
+        }).join("");
+        return `<div class="space-y-0.5"><div class="font-mono">${escapeHtml(String(md.outcome || ""))} · pool=${md.pool_size ?? "?"} · margin=${md.margin ?? "?"}/${md.min_margin ?? "?"} · thr=${md.threshold ?? "?"}</div>${cands ? `<ul class="list-disc pl-4 space-y-0.5 text-[var(--muted-foreground)]">${cands}</ul>` : ""}</div>`;
+      }).join("");
+      sections.push(`<details class="rounded-md border border-[var(--border)] bg-[var(--content)] px-2 py-1"><summary class="cursor-pointer font-semibold text-[var(--foreground)]">记忆检索诊断 (${diag.memoryRetrievals.length})</summary><div class="mt-1 space-y-1">${mHtml}</div></details>`);
+    }
+
+    if (diag.policyDecisions.length > 0 || diag.intentionDecisions.length > 0) {
+      const pItems = diag.policyDecisions.map((pd) => `<div><span class="font-mono text-[var(--primary)]">[准则/${escapeHtml(String(pd.action || ""))}]</span> ${escapeHtml(truncate(String(pd.rule || ""), 60))}</div>`);
+      const iItems = diag.intentionDecisions.map((idg) => `<div><span class="font-mono text-[var(--primary)]">[意图/${escapeHtml(String(idg.action || ""))}]</span> ${escapeHtml(truncate(String(idg.goal || ""), 60))}</div>`);
+      sections.push(`<details class="rounded-md border border-[var(--border)] bg-[var(--content)] px-2 py-1"><summary class="cursor-pointer font-semibold text-[var(--foreground)]">准则·意图裁判 (${pItems.length + iItems.length})</summary><div class="mt-1 space-y-0.5">${pItems.concat(iItems).join("")}</div></details>`);
+    }
+
+    if (diag.llmContexts.length > 0) {
+      const lHtml = diag.llmContexts.map((ctx) => {
+        const msgs = (Array.isArray(ctx.messages) ? ctx.messages : []).map((m) =>
+          `<div class="mt-1"><div class="font-mono text-[var(--muted-foreground)]">[${escapeHtml(String(m.role || ""))}]</div><pre class="mt-0.5 p-1.5 rounded bg-[var(--card)] border border-[var(--border)] whitespace-pre-wrap break-words max-h-40 overflow-y-auto scroll-thin text-[11px]">${escapeHtml(String(m.content || ""))}</pre></div>`
+        ).join("");
+        return `<div><div class="font-mono text-[var(--muted-foreground)]">gen_id=${ctx.gen_id} · stage=${(ctx.stage_ids || []).length}</div>${msgs}</div>`;
+      }).join("");
+      const cmpHtml = diag.llmCompletes.map((cmp) => {
+        const ttft = cmp.first_chunk_ms != null && cmp.started_ms != null ? `${cmp.first_chunk_ms - cmp.started_ms}ms` : "—";
+        const dur = cmp.ended_ms != null && cmp.started_ms != null ? `${cmp.ended_ms - cmp.started_ms}ms` : "—";
+        return `<div class="mt-1"><div class="font-mono text-[var(--muted-foreground)]">原始输出 · TTFT=${ttft} · 耗时=${dur} · clauses=${cmp.emitted_clauses ?? 0}</div><pre class="mt-0.5 p-1.5 rounded bg-[var(--card)] border border-[var(--border)] whitespace-pre-wrap break-words max-h-36 overflow-y-auto scroll-thin text-[11px]">${escapeHtml(String(cmp.raw_output || ""))}</pre></div>`;
+      }).join("");
+      sections.push(`<details class="rounded-md border border-[var(--border)] bg-[var(--content)] px-2 py-1"><summary class="cursor-pointer font-semibold text-[var(--foreground)]">LLM 白盒 Prompt 与原始输出</summary><div class="mt-1">${lHtml}${cmpHtml}</div></details>`);
+    }
+
+    return sections.length > 0 ? `<div class="space-y-1.5 pt-1 border-t border-[var(--border)]">${sections.join("")}</div>` : "";
   }
 
   function syncInspector() {
@@ -2242,14 +2304,14 @@
       const sx = timeToX(s.createdAt, ws, we);
       if (s.kind === "sensory" || s.kind === "intention") {
         tctx.save();
-        tctx.fillStyle = s.kind === "intention" ? sysColor("intention") : (sysColor(s.sys) || sysColor("sensory"));
+        tctx.fillStyle = s.kind === "intention" ? sysColor("intention") : (sysColor(s.sys) || sysColor("sensory_text"));
         tctx.translate(sx, yIn);
         tctx.rotate(Math.PI / 4);
         tctx.fillRect(-3.6, -3.6, 7.2, 7.2);
         tctx.restore();
       } else if (s.kind === "thought") {
         tctx.save();
-        tctx.strokeStyle = sysColor("consciousness");
+        tctx.strokeStyle = sysColor("reasoning");
         tctx.lineWidth = 1.6;
         tctx.beginPath();
         tctx.arc(sx, yOut, 3.6, 0, Math.PI * 2);
@@ -2257,7 +2319,7 @@
         tctx.restore();
       } else if (s.kind === "volition") {
         tctx.save();
-        tctx.fillStyle = sysColor("consciousness");
+        tctx.fillStyle = sysColor("reasoning");
         tctx.fillRect(sx - 3.6, yOut - 3.6, 7.2, 7.2);
         tctx.restore();
       } else if (s.kind === "memory") {
@@ -2348,6 +2410,27 @@
 
     const phx = timeToX(Math.max(ws, Math.min(we, viewTime)), ws, we);
     const phCol = isLive ? (light ? "#059669" : "#34D399") : (light ? "#D97706" : "#FBBF24");
+    if (rangeInMs !== null || rangeOutMs !== null) {
+      const a = rangeInMs !== null ? rangeInMs : viewTime;
+      const b = rangeOutMs !== null ? rangeOutMs : viewTime;
+      const r0 = Math.min(a, b);
+      const r1 = Math.max(a, b);
+      const rx0 = timeToX(Math.max(ws, Math.min(we, r0)), ws, we);
+      const rx1 = timeToX(Math.max(ws, Math.min(we, r1)), ws, we);
+      tctx.save();
+      tctx.fillStyle = light ? "rgba(2, 132, 199, 0.14)" : "rgba(56, 189, 248, 0.16)";
+      tctx.fillRect(rx0, 0, Math.max(2, rx1 - rx0), curveBot);
+      tctx.strokeStyle = light ? "#0284C7" : "#38BDF8";
+      tctx.lineWidth = 1.6;
+      tctx.setLineDash([4, 3]);
+      tctx.beginPath();
+      tctx.moveTo(rx0, 0);
+      tctx.lineTo(rx0, curveBot);
+      tctx.moveTo(rx1, 0);
+      tctx.lineTo(rx1, curveBot);
+      tctx.stroke();
+      tctx.restore();
+    }
     tctx.save();
     tctx.strokeStyle = phCol;
     tctx.lineWidth = 2;
@@ -2442,7 +2525,7 @@
       drawBarChart(stats, dtRealSec, nowReal);
       syncHeader(stats);
 
-      if (nowReal - lastShellPollReal > 3500) {
+      if (nowReal - lastShellPollReal > 3500 && !isOfflineArchive) {
         lastShellPollReal = nowReal;
         pollOnlineShells();
       }
@@ -2550,6 +2633,276 @@
     if (!b) { setBanner("后面没有更新的广播", 2000); return; }
     enterReplay(b.t, b);
   }
+  function updateRangeUi() {
+    if (!tlRangeLabelEl || !tlClearRangeBtn) return;
+    if (rangeInMs === null && rangeOutMs === null) {
+      tlRangeLabelEl.classList.add("hidden");
+      tlClearRangeBtn.classList.add("hidden");
+      tlRangeLabelEl.textContent = "";
+      return;
+    }
+    const a = rangeInMs !== null ? formatSimClock(rangeInMs, false) : "?";
+    const b = rangeOutMs !== null ? formatSimClock(rangeOutMs, false) : "?";
+    tlRangeLabelEl.textContent = `[${a} ~ ${b}]`;
+    tlRangeLabelEl.classList.remove("hidden");
+    tlClearRangeBtn.classList.remove("hidden");
+  }
+
+  function getEffectiveClipRange() {
+    if (!mirror) return null;
+    if (rangeInMs !== null || rangeOutMs !== null) {
+      const a = rangeInMs !== null ? rangeInMs : viewTime;
+      const b = rangeOutMs !== null ? rangeOutMs : viewTime;
+      return { start_ms: Math.floor(Math.min(a, b)), end_ms: Math.floor(Math.max(a, b)) };
+    }
+    const { ws, we } = getTimelineBounds();
+    const start = Math.max(mirror.sessionStart, ws);
+    const end = Math.min(mirror.head, we);
+    return { start_ms: Math.floor(Math.min(start, end)), end_ms: Math.floor(Math.max(start, end)) };
+  }
+
+  function loadOfflineRecords(records, label) {
+    if (!Array.isArray(records) || records.length === 0) {
+      setBanner("所选记录为空，无法回放", 3000);
+      return;
+    }
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    isOfflineArchive = true;
+    offlineRawRecords = records;
+    offlineLabel = String(label || "离线记录");
+    let firstT = Number(records[0].timestamp_ms || 0);
+    for (let i = 0; i < records.length; i++) {
+      const rt = Number(records[i].timestamp_ms);
+      if (Number.isFinite(rt) && rt < firstT) firstT = rt;
+    }
+    isReplayingBacklog = true;
+    resetView(firstT);
+    for (let i = 0; i < records.length; i++) {
+      mirror.ingest(records[i]);
+    }
+    isReplayingBacklog = false;
+    isLive = false;
+    speed = 0;
+    updateSpeedButtons();
+    const lastB = mirror.broadcasts.length > 0 ? mirror.broadcasts[mirror.broadcasts.length - 1] : null;
+    viewTime = lastB ? lastB.t : mirror.head;
+    if (btnExitOffline) btnExitOffline.classList.remove("hidden");
+    connBadge.textContent = `📂 离线回放: ${offlineLabel}`;
+    connBadge.className = "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border border-[var(--primary)] text-[var(--primary)] bg-[var(--content)]";
+    invalidateBarCurveCache();
+    syncAllPanels();
+    drawTimeline();
+    drawBarChart(subsystemStats(viewTime), 0, performance.now());
+    setBanner(`已加载离线回放：${offlineLabel}（${records.length} 条记录）`, 3500);
+  }
+
+  function exitOfflineMode() {
+    isOfflineArchive = false;
+    offlineRawRecords = null;
+    offlineLabel = "";
+    if (btnExitOffline) btnExitOffline.classList.add("hidden");
+    connectSSE();
+  }
+
+  async function refreshHistorySources() {
+    if (!selectHistoryEl) return;
+    try {
+      const resp = await fetch("/api/diagnostics/sources");
+      const data = await resp.json();
+      selectHistoryEl.innerHTML = "";
+      const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      const clips = Array.isArray(data.clips) ? data.clips : [];
+      const addOpt = (kind, item) => {
+        const opt = document.createElement("option");
+        opt.value = `${kind}:${item.id}`;
+        const tag = kind === "clip" ? "[切片]" : "[会话]";
+        const dur = formatDur(Number(item.duration_ms || 0));
+        opt.textContent = `${tag} ${item.id} · ${item.record_count}条 · 广播${item.broadcast_count} · ${dur}`;
+        selectHistoryEl.appendChild(opt);
+      };
+      clips.forEach((c) => addOpt("clip", c));
+      sessions.forEach((s) => addOpt("session", s));
+      if (clips.length === 0 && sessions.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "（暂无历史会话或切片）";
+        selectHistoryEl.appendChild(opt);
+      }
+    } catch {
+      setBanner("获取历史会话列表失败", 3000);
+    }
+  }
+
+  async function captureDiagnosticClip() {
+    const rng = getEffectiveClipRange();
+    if (!rng) return;
+    setBanner("正在生成诊断切片与图像…", 5000);
+    try {
+      const body = {
+        start_ms: rng.start_ms,
+        end_ms: rng.end_ms,
+        save: true,
+      };
+      if (isOfflineArchive && offlineRawRecords) {
+        body.records = offlineRawRecords;
+        body.session_id = offlineLabel;
+      }
+      const resp = await fetch("/api/diagnostics/clip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const res = await resp.json();
+      if (!res || !res.ok) {
+        setBanner(`截取失败：${res && res.error ? res.error : "未知错误"}`, 4000);
+        return;
+      }
+      const url = res.urls && res.urls.html ? res.urls.html : null;
+      setBanner(`已生成诊断切片：${res.clip_id}（异常线索 ${res.manifest?.anomaly_count ?? 0} 条）`, 5000);
+      if (url && typeof window.open === "function") {
+        window.open(url, "_blank");
+      }
+    } catch (err) {
+      setBanner(`截取失败：${err}`, 4000);
+    }
+  }
+
+  async function sliceCurrentToTrack() {
+    const rng = getEffectiveClipRange();
+    if (!rng) return;
+    try {
+      const body = { start_ms: rng.start_ms, end_ms: rng.end_ms };
+      if (isOfflineArchive && offlineRawRecords) {
+        body.records = offlineRawRecords;
+        body.session_id = offlineLabel;
+      }
+      const resp = await fetch("/api/diagnostics/to_track", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const res = await resp.json();
+      if (!res || !res.ok) {
+        setBanner(`转轨道失败：${res && res.error ? res.error : "未知错误"}`, 4000);
+        return;
+      }
+      refreshUserTracks();
+      setBanner(`已保存复现轨道：${res.id}（可在「环境轨道」加载）`, 4500);
+    } catch (err) {
+      setBanner(`转轨道失败：${err}`, 4000);
+    }
+  }
+
+  function exportPngSnapshot() {
+    if (!stageCanvas || !barCanvas || !tlCanvas) return;
+    const pad = 16;
+    const headH = 54;
+    const topH = Math.max(stageCanvas.height, barCanvas.height);
+    const totalW = stageCanvas.width + barCanvas.width + pad * 3;
+    const totalH = headH + topH + tlCanvas.height + pad * 3;
+    const off = document.createElement("canvas");
+    off.width = totalW;
+    off.height = totalH;
+    const ctx = off.getContext("2d");
+    const light = isLightTheme();
+    ctx.fillStyle = light ? "#F1F5F9" : "#060B17";
+    ctx.fillRect(0, 0, totalW, totalH);
+    ctx.fillStyle = light ? "#0F172A" : "#F1F5F9";
+    ctx.font = "bold 22px ui-sans-serif, 'Microsoft YaHei UI', sans-serif";
+    const srcTag = isOfflineArchive ? `离线:${offlineLabel}` : "实时内核";
+    ctx.fillText(`MSub 认知快照 · ${formatSimClock(viewTime)} · ${srcTag}`, pad, 34);
+    ctx.drawImage(stageCanvas, pad, headH);
+    ctx.drawImage(barCanvas, pad * 2 + stageCanvas.width, headH);
+    ctx.drawImage(tlCanvas, pad, headH + topH + pad, totalW - pad * 2, tlCanvas.height);
+    const dataUrl = off.toDataURL("image/png");
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = `msub-snapshot-${Math.floor(viewTime)}.png`;
+    a.click();
+    setBanner("已导出当前观测台 PNG 图像", 2500);
+  }
+
+  if (tlMarkInBtn) {
+    tlMarkInBtn.addEventListener("click", () => {
+      rangeInMs = viewTime;
+      updateRangeUi();
+      drawTimeline();
+    });
+  }
+  if (tlMarkOutBtn) {
+    tlMarkOutBtn.addEventListener("click", () => {
+      rangeOutMs = viewTime;
+      updateRangeUi();
+      drawTimeline();
+    });
+  }
+  if (tlClearRangeBtn) {
+    tlClearRangeBtn.addEventListener("click", () => {
+      rangeInMs = null;
+      rangeOutMs = null;
+      updateRangeUi();
+      drawTimeline();
+    });
+  }
+  if (tlCaptureClipBtn) tlCaptureClipBtn.addEventListener("click", captureDiagnosticClip);
+  if (tlExportPngBtn) tlExportPngBtn.addEventListener("click", exportPngSnapshot);
+  if (tlSliceTrackBtn) tlSliceTrackBtn.addEventListener("click", sliceCurrentToTrack);
+  if (btnExitOffline) btnExitOffline.addEventListener("click", exitOfflineMode);
+  if (btnHistoryToggle && historyPanelEl) {
+    btnHistoryToggle.addEventListener("click", () => {
+      const hidden = historyPanelEl.classList.toggle("hidden");
+      if (!hidden) refreshHistorySources();
+    });
+  }
+  if (btnRefreshHistory) btnRefreshHistory.addEventListener("click", refreshHistorySources);
+  if (btnLoadHistory && selectHistoryEl) {
+    btnLoadHistory.addEventListener("click", async () => {
+      const val = String(selectHistoryEl.value || "");
+      const sep = val.indexOf(":");
+      if (sep <= 0) return;
+      const kind = val.slice(0, sep);
+      const id = val.slice(sep + 1);
+      try {
+        const resp = await fetch(`/api/diagnostics/source?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
+        const data = await resp.json();
+        if (!data || !data.ok) {
+          setBanner(`加载失败：${data && data.error ? data.error : "未知错误"}`, 3500);
+          return;
+        }
+        loadOfflineRecords(data.records || [], id);
+        if (historyPanelEl) historyPanelEl.classList.add("hidden");
+      } catch (err) {
+        setBanner(`加载失败：${err}`, 3500);
+      }
+    });
+  }
+  if (inputImportJsonl) {
+    inputImportJsonl.addEventListener("change", (e) => {
+      const file = e.target && e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const lines = String(reader.result || "").split(/\r?\n/);
+        const recs = [];
+        for (let i = 0; i < lines.length; i++) {
+          const s = lines[i].trim();
+          if (!s) continue;
+          try {
+            const obj = JSON.parse(s);
+            if (obj && typeof obj === "object") recs.push(obj);
+          } catch {}
+        }
+        loadOfflineRecords(recs, file.name);
+        if (historyPanelEl) historyPanelEl.classList.add("hidden");
+      };
+      reader.readAsText(file, "utf-8");
+      e.target.value = "";
+    });
+  }
+
   document.getElementById("tl-prev-bcast").addEventListener("click", stepPrevBroadcast);
   document.getElementById("tl-next-bcast").addEventListener("click", stepNextBroadcast);
   document.getElementById("tl-go-live").addEventListener("click", goLive);
@@ -2760,8 +3113,8 @@
     mirror.logs.forEach((rec) => {
       const el = logDomMap.get(rec.id);
       if (!el) return;
-      if (rec.type === "thought") el.style.borderLeftColor = hexToRgba(sysColor("consciousness"), 0.55);
-      else if (rec.type === "volition") el.style.borderLeftColor = sysColor("consciousness");
+      if (rec.type === "thought") el.style.borderLeftColor = hexToRgba(sysColor("reasoning"), 0.55);
+      else if (rec.type === "volition") el.style.borderLeftColor = sysColor("reasoning");
       else if (rec.type === "memory") el.style.borderLeftColor = sysColor("memory");
       else if (rec.type === "action") el.style.borderLeftColor = sysColor("action");
     });

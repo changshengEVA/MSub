@@ -7,9 +7,9 @@ from msub.subsystems.archive import (
     SqliteMarkdownArchiveStore,
 )
 from msub.subsystems.base import BaseSubsystem, EnvelopeStore
-from msub.subsystems.consciousness import (
-    ConsciousnessBackend,
-    ConsciousnessSubsystem,
+from msub.subsystems.reasoning import (
+    ReasoningBackend,
+    ReasoningSubsystem,
     RecordingBackend,
     TemplateBackend,
 )
@@ -57,7 +57,6 @@ from msub.subsystems.resolution import (
 )
 from msub.subsystems.sensory import (
     AuditorySensorySubsystem,
-    SensorySubsystem,
     TextSensorySubsystem,
     VisualSensorySubsystem,
 )
@@ -70,8 +69,8 @@ __all__ = [
     "BaseSubsystem",
     "ClosureJudge",
     "ConflictJudge",
-    "ConsciousnessBackend",
-    "ConsciousnessSubsystem",
+    "ReasoningBackend",
+    "ReasoningSubsystem",
     "ConsolidationResult",
     "DraftEpisodicEvent",
     "DriveSubsystem",
@@ -108,7 +107,6 @@ __all__ = [
     "RuleConsolidator",
     "RuleIntentionExtractor",
     "RulePolicyExtractor",
-    "SensorySubsystem",
     "SqliteMarkdownArchiveStore",
     "TemplateBackend",
     "TextSensorySubsystem",

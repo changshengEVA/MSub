@@ -16,8 +16,9 @@ class GatewayShellClient:
     def __init__(
         self,
         gateway_url: str,
-        channels: Mapping[str, str],
+        channels: Mapping[str, str] | None = None,
         *,
+        sensors: Mapping[str, str] | None = None,
         channel_meta: Mapping[str, Mapping[str, Any]] | None = None,
         self_identity: Mapping[str, Any] | None = None,
         modalities: Sequence[str] = ("text",),
@@ -30,7 +31,12 @@ class GatewayShellClient:
         self.gateway_url = str(gateway_url).strip()
         self._channels: dict[str, str] = {
             str(k).strip().lower(): str(v or "").strip()
-            for k, v in channels.items()
+            for k, v in (channels or {}).items()
+            if str(k).strip()
+        }
+        self._sensors: dict[str, str] = {
+            str(k).strip().lower(): str(v or "").strip()
+            for k, v in (sensors or {}).items()
             if str(k).strip()
         }
         self._channel_meta: dict[str, dict[str, Any]] = {
@@ -65,6 +71,10 @@ class GatewayShellClient:
     def channels(self) -> dict[str, str]:
         return dict(self._channels)
 
+    @property
+    def sensors(self) -> dict[str, str]:
+        return dict(self._sensors)
+
     def _next_req_id(self) -> str:
         self._req_seq += 1
         return f"gw-{self._req_seq}"
@@ -82,6 +92,8 @@ class GatewayShellClient:
             "streaming_output": self._streaming_output,
             "req_id": req_id,
         }
+        if self._sensors:
+            frame["sensors"] = dict(self._sensors)
         if self._channel_meta:
             frame["channel_meta"] = {k: dict(v) for k, v in self._channel_meta.items()}
         if self._self_identity:
@@ -94,15 +106,22 @@ class GatewayShellClient:
         self,
         channels: Mapping[str, str],
         *,
+        sensors: Mapping[str, str] | None = None,
         channel_meta: Mapping[str, Mapping[str, Any]] | None = None,
         self_identity: Mapping[str, Any] | None = None,
     ) -> bool:
-        """Update registered channel map (and optional topology/identity) and re-register live."""
+        """Update registered channel/sensor maps (and optional topology/identity) and re-register live."""
         self._channels = {
             str(k).strip().lower(): str(v or "").strip()
             for k, v in channels.items()
             if str(k).strip()
         }
+        if sensors is not None:
+            self._sensors = {
+                str(k).strip().lower(): str(v or "").strip()
+                for k, v in sensors.items()
+                if str(k).strip()
+            }
         if channel_meta is not None:
             self._channel_meta = {
                 str(k).strip().lower(): dict(v)
@@ -112,7 +131,7 @@ class GatewayShellClient:
         if self_identity is not None:
             self._self_identity = dict(self_identity)
         conn = self._conn
-        if conn is None or conn.closed or not self._channels:
+        if conn is None or conn.closed or (not self._channels and not self._sensors):
             return False
         req_id = self._next_req_id()
         try:
@@ -257,8 +276,13 @@ class GatewayShellClient:
                         registered = True
                         backoff = 0.5
                         self.connected_event.set()
-                        ch_names = ", ".join(self._channels.keys())
-                        self._log(f"[shell] 已接入大脑网关 {self.gateway_url}（通道：{ch_names}）")
+                        parts: list[str] = []
+                        if self._channels:
+                            parts.append("通道：" + ", ".join(self._channels.keys()))
+                        if self._sensors:
+                            parts.append("感知：" + ", ".join(self._sensors.keys()))
+                        summary = "，".join(parts) or "无"
+                        self._log(f"[shell] 已接入大脑网关 {self.gateway_url}（{summary}）")
                         continue
                     await self._dispatch_frame(msg)
             except asyncio.CancelledError:

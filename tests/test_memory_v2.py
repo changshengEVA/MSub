@@ -13,7 +13,7 @@ from msub.contracts import SignalKind
 from msub.core import UnconsciousContainer, VirtualClock
 from msub.subsystems import (
     ActionSubsystem,
-    ConsciousnessSubsystem,
+    ReasoningSubsystem,
     DriveSubsystem,
     EmbeddingMemoryStore,
     EntityKnowledgeGraph,
@@ -23,7 +23,7 @@ from msub.subsystems import (
     RawEpisodeItem,
     RecordingBackend,
     RuleConsolidator,
-    SensorySubsystem,
+    TextSensorySubsystem,
 )
 from msub.subsystems.memory import _format_memory_echo
 from msub.subsystems.memory_episodic import EpisodicEvent
@@ -52,7 +52,7 @@ class _ScriptedBackend:
 # 1. Startup latency coalescing + Route B entity disambiguation + 10-min cooldown
 def test_startup_latency_coalesces_entity_cognition_echo() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     graph = EntityKnowledgeGraph()
     graph.upsert_entity(
         "qq_user:10001",
@@ -77,12 +77,12 @@ def test_startup_latency_coalesces_entity_cognition_echo() -> None:
         entity_mention_cooldown_ms=10 * 60_000,
     )
     backend = RecordingBackend(chunks=["<thought>认出思妹饭是主人了。</thought>"])
-    cons = ConsciousnessSubsystem(backend, startup_latency_ms=250)
+    cons = ReasoningSubsystem(backend, startup_latency_ms=250)
     container = UnconsciousContainer(clock, [sensory, memory, cons])
 
     sensory.ingest(
         "群友提到思妹饭Month3Day3刚才说了个想法",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={"platform": "qq", "channel_scope": "group", "sender_name": "路人甲", "sender_role": "member", "mentioned_self": True},
     )
@@ -114,7 +114,7 @@ def test_startup_latency_coalesces_entity_cognition_echo() -> None:
     clock.advance_to(60_000)
     sensory.ingest(
         "思妹饭Month3Day3又说话了",
-        channel="dialog",
+        stimulus_kind="dialog",
         origin="im_qq_g897265756",
         extra_payload={"platform": "qq", "channel_scope": "group", "sender_name": "路人乙", "sender_role": "member", "mentioned_self": True},
     )
@@ -188,12 +188,12 @@ def test_rule_consolidator_information_gain_and_tool_synthesis() -> None:
     noise_items = [
         RawEpisodeItem(
             timestamp_ms=i * 1000,
-            signal_id=f"sensory:{i}",
+            signal_id=f"sensory_text:{i}",
             kind=SignalKind.SENSORY_ONSET,
             text="[动画表情]" if i % 2 == 0 else "[图片]",
             urgency_u=0.58,
             is_unclosed=False,
-            channel="env",
+            stimulus_kind="env",
             origin="im_qq_g1",
             channel_scope="group",
         )
@@ -217,12 +217,12 @@ def test_rule_consolidator_information_gain_and_tool_synthesis() -> None:
     silent_important = [
         RawEpisodeItem(
             timestamp_ms=1_000,
-            signal_id="sensory:100",
+            signal_id="sensory_text:100",
             kind=SignalKind.SENSORY_ONSET,
             text="明早九点半要提交架构评审材料",
             urgency_u=0.85,
             is_unclosed=False,
-            channel="dialog",
+            stimulus_kind="dialog",
             origin="im_qq",
             channel_scope="private",
             platform="qq",
@@ -247,11 +247,11 @@ def test_rule_consolidator_information_gain_and_tool_synthesis() -> None:
     # 3c. Tool call + tool return inside MemorySubsystem: tool command does NOT trigger retrieval,
     #     and IS consolidated with the return into a single objective fact.
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     store = KeywordMemoryStore()
     archive = InMemoryArchiveStore()
     memory = MemorySubsystem(store, archive=archive, episode_settle_ms=10_000)
-    cons = ConsciousnessSubsystem(
+    cons = ReasoningSubsystem(
         _ScriptedBackend([
             '<volition tool="gmail_search">Offer</volition>',
             "<thought>没有找到新的 Offer 邮件。</thought>",
@@ -261,7 +261,7 @@ def test_rule_consolidator_information_gain_and_tool_synthesis() -> None:
     action = ActionSubsystem(
         tool_result_sink=lambda tn, rt, m: sensory.ingest(
             f"（工具返回 · {tn}）{rt}",
-            channel="tool",
+            stimulus_kind="tool",
             extra_payload={"reply_to": m.get("focus_id", "")},
         )
     )
@@ -273,7 +273,7 @@ def test_rule_consolidator_information_gain_and_tool_synthesis() -> None:
     action.register_tool("gmail_search", _gmail_search)
     container = UnconsciousContainer(clock, [sensory, memory, cons, action])
 
-    sensory.ingest("帮我查查邮箱有没有新 Offer", channel="dialog", origin="im_qq")
+    sensory.ingest("帮我查查邮箱有没有新 Offer", stimulus_kind="dialog", origin="im_qq")
     clock.advance_to(20_000)
 
     # No memory_echo should be triggered by the outbound tool command.
@@ -321,10 +321,10 @@ def test_margin_gate_blocks_flat_noise_and_formats_past_tense(tmp_path: Path) ->
 
     # Test MemorySubsystem blocks flat echo cleanly.
     clock = VirtualClock(40 * 60_000)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     memory = MemorySubsystem(store, min_latency_ms=100, min_margin=0.08)
     container = UnconsciousContainer(clock, [sensory, memory])
-    sensory.ingest("泛化平顶查询", channel="dialog", origin="im_qq")
+    sensory.ingest("泛化平顶查询", stimulus_kind="dialog", origin="im_qq")
     clock.run_for(500)
     assert not any(
         r.event_type == "SIGNAL_EMITTED" and r.data.get("kind") == "memory_echo"
@@ -338,7 +338,7 @@ def test_margin_gate_blocks_flat_noise_and_formats_past_tense(tmp_path: Path) ->
         ev.embedding = _ortho_vec(0.45, idx)
     client._mapping["精准特异性线索"] = _ortho_vec(0.72, 1)
     clock.advance_to(45 * 60_000)
-    sensory.ingest("精准特异性线索", channel="dialog", origin="im_qq")
+    sensory.ingest("精准特异性线索", stimulus_kind="dialog", origin="im_qq")
     clock.run_for(500)
 
     echoes = [
@@ -358,7 +358,7 @@ def test_margin_gate_blocks_flat_noise_and_formats_past_tense(tmp_path: Path) ->
 def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
     # 5a. Ignored echo does NOT reinforce; adopted echo DOES reinforce (+stability_ms * 1.35) and exports!
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     store = KeywordMemoryStore()
     graph = EntityKnowledgeGraph()
     graph.upsert_entity("qq_user:10001", "思妹饭", "person", trust_tier="owner_direct", now_ms=0)
@@ -382,7 +382,7 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
         "<thought>先等等看。</thought>",
         '<volition channel="im_qq">我记得思妹饭确实在调试 MSub 记忆图谱模块。</volition>',
     ])
-    cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, startup_latency_ms=0)
     memory = MemorySubsystem(store, graph=graph, min_latency_ms=100, refractory_ms=1_000)
     UnconsciousContainer(clock, [sensory, cons, memory])
 
@@ -392,7 +392,7 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
     orig_rc = ev.reinforce_count
 
     clock.advance_to(10_000)
-    sensory.ingest("MSub 记忆图谱", channel="dialog", origin="im_qq")
+    sensory.ingest("MSub 记忆图谱", stimulus_kind="dialog", origin="im_qq")
     clock.advance_to(12_000)
     # Consciousness emitted an unrelated thought -> MUST NOT reinforce yet!
     assert ev.reinforce_count == orig_rc
@@ -400,7 +400,7 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
 
     # Advance past the 60s reinforcement window & stage decay so the second echo and adopting thought both broadcast.
     clock.advance_to(80_000)
-    sensory.ingest("记得 MSub 记忆图谱模块吗？", channel="dialog", origin="im_qq")
+    sensory.ingest("记得 MSub 记忆图谱模块吗？", stimulus_kind="dialog", origin="im_qq")
     clock.advance_to(82_000)
     assert ev.reinforce_count == orig_rc + 1
     assert ev.stability_ms == pytest.approx(orig_stab * 1.35)

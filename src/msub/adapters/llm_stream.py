@@ -1,4 +1,4 @@
-"""OpenAI-compatible SSE streaming backend implementing ConsciousnessBackend."""
+"""OpenAI-compatible SSE streaming backend implementing ReasoningBackend."""
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +12,7 @@ from urllib.request import Request, build_opener
 
 from msub.adapters.config import Endpoint
 from msub.adapters.http_json import ModelAPIError, _NoRedirect
-from msub.subsystems.consciousness.context_pruner import GenerationRequest
+from msub.subsystems.reasoning.context_pruner import GenerationRequest
 
 
 def parse_sse_line(raw_line: str) -> tuple[str | None, bool]:

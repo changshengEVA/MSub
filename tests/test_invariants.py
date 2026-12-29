@@ -6,12 +6,12 @@ from msub.core import P_MIN, UnconsciousContainer, ValveParams, VirtualClock, ka
 from msub.subsystems import (
     ActionSubsystem,
     BaseSubsystem,
-    ConsciousnessSubsystem,
+    ReasoningSubsystem,
     DriveSubsystem,
     IntentionSubsystem,
     KeywordMemoryStore,
     MemorySubsystem,
-    SensorySubsystem,
+    TextSensorySubsystem,
     TemplateBackend,
 )
 
@@ -34,11 +34,11 @@ def _ignitions(container: UnconsciousContainer, focus_id: str | None = None):
 # 1. Single discharge assertion
 def test_invariant_1_single_discharge_and_monotonic_presence() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     probe = _Probe()
     container = UnconsciousContainer(clock, [sensory, probe])
 
-    s_env = sensory.ingest("一次性外部脉冲", channel="dialog", u0=0.85, p0=0.9, tau_p_ms=5_000)
+    s_env = sensory.ingest("一次性外部脉冲", stimulus_kind="dialog", u0=0.85, p0=0.9, tau_p_ms=5_000)
     seen_p: list[float] = []
     orig_on_b = probe.on_broadcast
 
@@ -64,7 +64,7 @@ def test_invariant_1_single_discharge_and_monotonic_presence() -> None:
 def test_invariant_2_busy_gap_short_and_long() -> None:
     # Short interruption: rebounds after sensory cools down.
     clock1 = VirtualClock(0)
-    sensory1 = SensorySubsystem()
+    sensory1 = TextSensorySubsystem()
     probe1 = _Probe()
     c1 = UnconsciousContainer(clock1, [sensory1, probe1])
 
@@ -78,9 +78,9 @@ def test_invariant_2_busy_gap_short_and_long() -> None:
         kappa=0.6,
     )
     clock1.advance_to(1_000)
-    sensory1.ingest("打断一", channel="dialog")
+    sensory1.ingest("打断一", stimulus_kind="dialog")
     clock1.advance_to(3_500)
-    sensory1.ingest("打断二", channel="dialog")
+    sensory1.ingest("打断二", stimulus_kind="dialog")
     clock1.advance_to(30_000)
 
     times = [rec.timestamp_ms for rec in _ignitions(c1, open_env.signal_id)]
@@ -90,7 +90,7 @@ def test_invariant_2_busy_gap_short_and_long() -> None:
 
     # Long interaction: 5 min of pulses every 2.5s causes open_env to evaporate without rebound.
     clock2 = VirtualClock(0)
-    sensory2 = SensorySubsystem()
+    sensory2 = TextSensorySubsystem()
     probe2 = _Probe()
     c2 = UnconsciousContainer(clock2, [sensory2, probe2])
 
@@ -104,10 +104,10 @@ def test_invariant_2_busy_gap_short_and_long() -> None:
         kappa=0.6,
     )
     clock2.advance_to(1_000)
-    sensory2.ingest("连续对话 0", channel="dialog")
+    sensory2.ingest("连续对话 0", stimulus_kind="dialog")
     for k in range(1, 121):
         clock2.advance_to(1_000 + k * 2_500)
-        sensory2.ingest(f"连续对话 {k}", channel="dialog")
+        sensory2.ingest(f"连续对话 {k}", stimulus_kind="dialog")
     clock2.run_for(30_000)
 
     times2 = [rec.timestamp_ms for rec in _ignitions(c2, open_env2.signal_id)]
@@ -192,7 +192,7 @@ def test_invariant_4_night_wakeup_and_idle_sleep() -> None:
 def test_invariant_5_intention_recovery_cue_and_expiry() -> None:
     # Daytime recovery after 4 min of dialog pulses.
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     intention = IntentionSubsystem()
     c = UnconsciousContainer(clock, [sensory, intention])
 
@@ -203,7 +203,7 @@ def test_invariant_5_intention_recovery_cue_and_expiry() -> None:
     for k in range(1, 97):  # 4 minutes at 2.5s intervals
         last_pulse = k * 2_500
         clock.advance_to(last_pulse)
-        sensory.ingest(f"聊点别的 {k}", channel="dialog")
+        sensory.ingest(f"聊点别的 {k}", stimulus_kind="dialog")
 
     during = [r for r in _ignitions(c, intent.signal_id) if 0 < r.timestamp_ms <= last_pulse]
     assert during == []
@@ -216,14 +216,14 @@ def test_invariant_5_intention_recovery_cue_and_expiry() -> None:
 
     # Cue-triggered ignition.
     clock_cue = VirtualClock(0)
-    sensory_cue = SensorySubsystem()
+    sensory_cue = TextSensorySubsystem()
     intention_cue = IntentionSubsystem()
     c_cue = UnconsciousContainer(clock_cue, [sensory_cue, intention_cue])
     cue_env = intention_cue.add("把结论发给小张", cue="小张")
     assert _ignitions(c_cue, cue_env.signal_id) == []
 
     clock_cue.advance_to(5_000)
-    sensory_cue.ingest("刚看到小张上线了", channel="dialog")
+    sensory_cue.ingest("刚看到小张上线了", stimulus_kind="dialog")
     cue_hits = _ignitions(c_cue, cue_env.signal_id)
     assert len(cue_hits) == 1
     assert cue_hits[0].timestamp_ms - 5_000 <= 5
@@ -266,18 +266,18 @@ def test_invariant_6_pruner_drops_evaporated_thoughts() -> None:
             yield f"<thought>（默念）{txt}</thought>"
 
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     recorder = _DistinctBackend()
-    consciousness = ConsciousnessSubsystem(recorder, startup_latency_ms=0)
+    consciousness = ReasoningSubsystem(recorder, startup_latency_ms=0)
     UnconsciousContainer(clock, [sensory, consciousness])
 
-    sensory.ingest("第一句话", channel="dialog")
+    sensory.ingest("第一句话", stimulus_kind="dialog")
     clock.run_for(2_000)
     assert len(recorder.requests) == 1
 
     # Advance 200s so thought A (tau_p=30s) has P <= P_MIN.
     clock.advance_to(200_000)
-    sensory.ingest("第二句话（最近）", channel="env")
+    sensory.ingest("第二句话（最近）", stimulus_kind="env")
     clock.run_for(100)
     assert len(recorder.requests) == 2
 
@@ -291,7 +291,7 @@ def test_invariant_6_pruner_drops_evaporated_thoughts() -> None:
         notify=False,
     )
     assert recent_env.onset_ms == clock.now_ms()
-    sensory.ingest("第三句话", channel="dialog")
+    sensory.ingest("第三句话", stimulus_kind="dialog")
     clock.run_for(100)
     assert len(recorder.requests) == 3
 
@@ -301,7 +301,7 @@ def test_invariant_6_pruner_drops_evaporated_thoughts() -> None:
     assert "新鲜念头BETA" in user_msg
     # Focus must NOT be duplicated in "舞台其它在场信号" and internal signal_ids must NOT leak.
     assert user_msg.count("第三句话") == 1
-    assert "sensory:" not in user_msg
+    assert "sensory_text:" not in user_msg
     assert "consciousness:" not in user_msg
 
 
@@ -316,11 +316,11 @@ def test_offstage_latent_signals_never_leak_into_stage_prompt_or_theta() -> None
             yield "<thought>（默念）嗯。</thought>"
 
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     drive = DriveSubsystem()
     intention = IntentionSubsystem()
     backend = _CaptureBackend()
-    cons = ConsciousnessSubsystem(backend, startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, startup_latency_ms=0)
     container = UnconsciousContainer(clock, [sensory, drive, intention, cons])
 
     # Latent off-stage drive and unmatched cue intention.
@@ -328,12 +328,12 @@ def test_offstage_latent_signals_never_leak_into_stage_prompt_or_theta() -> None
     intention.add("把结论发给小张", cue="小张")
 
     # Unrelated dialog: theta must start at bare U_floor = 0.12 (zero self-suppression, zero latent inflation).
-    sensory.ingest("昨天晚上熬夜了，今天有点困", channel="dialog")
+    sensory.ingest("昨天晚上熬夜了，今天有点困", stimulus_kind="dialog")
     clock.run_for(200)
 
     b1 = _ignitions(container)[0]
     assert b1.data["theta"] == ValveParams().u_floor
-    assert b1.data["stage_ids"] == ["sensory:1"]
+    assert b1.data["stage_ids"] == ["sensory_text:1"]
     prompt = "\n".join(m["content"] for m in backend.requests[0].messages)
     assert "年底工作还没着落" not in prompt
     assert "把结论发给小张" not in prompt
@@ -342,7 +342,7 @@ def test_offstage_latent_signals_never_leak_into_stage_prompt_or_theta() -> None
 
     # Suppressed weak env noise while stage is busy must NOT enter next broadcast's stage.
     clock.advance_to(1_000)
-    busy_probe = sensory.ingest("连续对话一", channel="dialog")
+    busy_probe = sensory.ingest("连续对话一", stimulus_kind="dialog")
     # Artificially raise Theta above env default (0.62) via on-stage efference copies.
     for i in range(4):
         cons.emit(
@@ -354,9 +354,9 @@ def test_offstage_latent_signals_never_leak_into_stage_prompt_or_theta() -> None
             stage_onset_ms=clock.now_ms(),
             notify=False,
         )
-    weak = sensory.ingest("窗外微弱树叶声", channel="env", u0=0.50)
+    weak = sensory.ingest("窗外微弱树叶声", stimulus_kind="env", u0=0.50)
     assert len(_ignitions(container, weak.signal_id)) == 0
-    sensory.ingest("高优打断事件", channel="dialog", u0=0.95)
+    sensory.ingest("高优打断事件", stimulus_kind="dialog", u0=0.95)
     clock.run_for(100)
     last_b = _ignitions(container)[-1]
     assert weak.signal_id not in last_b.data["stage_ids"]
@@ -366,7 +366,7 @@ def test_offstage_latent_signals_never_leak_into_stage_prompt_or_theta() -> None
 # 8. Autonomous progress refresh & closure without closes/advances IDs
 def test_autonomous_intention_and_drive_resolution() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     thought_probe = _Probe("consciousness")
     intention = IntentionSubsystem()
     drive = DriveSubsystem()
@@ -386,18 +386,18 @@ def test_autonomous_intention_and_drive_resolution() -> None:
 
     # Anxiety mention must NOT close drive.
     clock.advance_to(30_000)
-    sensory.ingest("年底工作还没着落，好焦虑啊", channel="dialog")
+    sensory.ingest("年底工作还没着落，好焦虑啊", stimulus_kind="dialog")
     clock.run_for(100)
     assert d_env.kappa > 0.0
 
     # Resolution evidence closes both autonomously without any signal_id!
     clock.advance_to(40_000)
-    sensory.ingest("太好了，年底工作已经着落了，拿到offer了", channel="dialog")
+    sensory.ingest("太好了，年底工作已经着落了，拿到offer了", stimulus_kind="dialog")
     clock.run_for(100)
     assert d_env.kappa == 0.0
 
     clock.advance_to(50_000)
-    sensory.ingest("两份周报差异已经对比完了", channel="dialog")
+    sensory.ingest("两份周报差异已经对比完了", stimulus_kind="dialog")
     clock.run_for(100)
     assert i_env.kappa == 0.0
 
@@ -405,17 +405,17 @@ def test_autonomous_intention_and_drive_resolution() -> None:
 # Consciousness mechanics: interrupt splicing, deferred baton closure, own rebound
 def test_consciousness_interrupt_baton_and_rebound() -> None:
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     backend = TemplateBackend(pace_ms=600)
-    consciousness = ConsciousnessSubsystem(backend, startup_latency_ms=0)
+    consciousness = ReasoningSubsystem(backend, startup_latency_ms=0)
     action = ActionSubsystem()
     container = UnconsciousContainer(clock, [sensory, consciousness, action])
 
     # Mid-stream interrupt at +200ms while waiting 600ms between thought and volition.
-    sensory.ingest("能帮我看看吗？", channel="dialog")
+    sensory.ingest("能帮我看看吗？", stimulus_kind="dialog")
     clock.advance_to(200)
     assert consciousness.is_streaming
-    sensory.ingest("等等，先看这个！", channel="dialog")
+    sensory.ingest("等等，先看这个！", stimulus_kind="dialog")
     clock.run_for(5_000)
 
     interrupts = [r for r in container.trace.records if r.event_type == "STREAM_INTERRUPTED"]
@@ -440,17 +440,17 @@ def test_consciousness_interrupt_baton_and_rebound() -> None:
                 yield "<thought>（默念）先回应打断。</thought>"
 
     clock_b = VirtualClock(0)
-    sensory_b = SensorySubsystem()
+    sensory_b = TextSensorySubsystem()
     rec_b = _SlowReboundBackend()
-    cons_b = ConsciousnessSubsystem(rec_b, startup_latency_ms=0)
+    cons_b = ReasoningSubsystem(rec_b, startup_latency_ms=0)
     UnconsciousContainer(clock_b, [sensory_b, cons_b])
 
-    sensory_b.ingest("触发问题", channel="env")
+    sensory_b.ingest("触发问题", stimulus_kind="env")
     clock_b.advance_to(5_000)
     # Rebound started (idx==1) and stalled waiting 2000ms. Verify open env STILL has kappa > 0!
-    open_env = cons_b.get("consciousness:1")
+    open_env = cons_b.get("reasoning:1")
     assert open_env is not None and open_env.kappa > 0.0
-    sensory_b.ingest("外部临时插话", channel="dialog")
+    sensory_b.ingest("外部临时插话", stimulus_kind="dialog")
     clock_b.run_for(100)
     # Because idx==1 was interrupted before emitting any clause, open_env kappa MUST remain intact!
     assert open_env.kappa > 0.0
@@ -468,23 +468,23 @@ def test_consciousness_interrupt_baton_and_rebound() -> None:
                 yield "<thought>（默念）接上刚才，想明白了。</thought>"
 
     clock2 = VirtualClock(0)
-    sensory2 = SensorySubsystem()
+    sensory2 = TextSensorySubsystem()
     rec2 = _OpenOnceBackend()
-    cons2 = ConsciousnessSubsystem(rec2, startup_latency_ms=0)
+    cons2 = ReasoningSubsystem(rec2, startup_latency_ms=0)
     UnconsciousContainer(clock2, [sensory2, cons2])
 
-    sensory2.ingest("触发问题", channel="env")
+    sensory2.ingest("触发问题", stimulus_kind="env")
     clock2.advance_to(20_000)
     # Initial generation + exactly 1 rebound generation (closed thoughts must not self-loop).
     assert len(rec2.requests) == 2
-    first_env = cons2.get("consciousness:1")
+    first_env = cons2.get("reasoning:1")
     assert first_env is not None and first_env.kappa == 0.0
     open_envs = [e for e in cons2.observe_envelopes(clock2.now_ms()) if e.kappa > 0.0]
     assert open_envs == []
 
 
 def test_persona_injection_preserves_protocol_and_zero_theta_inflation() -> None:
-    from msub.subsystems.consciousness import SYSTEM_PROMPT, build_system_prompt
+    from msub.subsystems.reasoning import SYSTEM_PROMPT, build_system_prompt
 
     assert build_system_prompt(None) == SYSTEM_PROMPT
     assert build_system_prompt("   ") == SYSTEM_PROMPT
@@ -498,12 +498,12 @@ def test_persona_injection_preserves_protocol_and_zero_theta_inflation() -> None
             yield "<thought>（默念）嗯。</thought>"
 
     clock = VirtualClock(0)
-    sensory = SensorySubsystem()
+    sensory = TextSensorySubsystem()
     backend = _CaptureBackend()
-    cons = ConsciousnessSubsystem(backend, persona="说话简短温和，像熟人夜聊。", startup_latency_ms=0)
+    cons = ReasoningSubsystem(backend, persona="说话简短温和，像熟人夜聊。", startup_latency_ms=0)
     container = UnconsciousContainer(clock, [sensory, cons])
 
-    sensory.ingest("夜深了", channel="dialog")
+    sensory.ingest("夜深了", stimulus_kind="dialog")
     clock.run_for(100)
 
     b1 = _ignitions(container)[0]
@@ -515,7 +515,7 @@ def test_persona_injection_preserves_protocol_and_zero_theta_inflation() -> None
     # Hot-update persona without restarting runtime.
     cons.set_persona("冷静干练，直击重点。")
     clock.advance_to(30_000)
-    sensory.ingest("汇报进度", channel="dialog")
+    sensory.ingest("汇报进度", stimulus_kind="dialog")
     clock.run_for(100)
     sys_msg2 = backend.requests[1].messages[0]["content"]
     assert "冷静干练，直击重点。" in sys_msg2
