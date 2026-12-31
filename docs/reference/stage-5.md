@@ -84,3 +84,21 @@
 | **阶段5（当前）** | **剥离“意识流（语言符号流）= 意识本身”的纯符号中心主义** | **将“意识”归还给多模态共现的舞台整体，将 LLM 还原为意识中的符号推理器官，使连续感知觉（视觉）与直觉联想成为心智的一等公民** |
 
 > **反思注意**：切忌在尚未想透上述四个底层动力学问题之前，过早滑入“用截图工具 + 看图说话提示词给聊天机器人打多模态补丁”的工程捷径。视觉的接入不是为了多支持一种文件格式，而是为了检验：**当非符号的连续世界涌入同一套无意识时间场时，一个既有无言知觉与直觉回声、又有按需浮现的符号思考的完整主体，能否自然生长出来。**
+
+---
+
+### 五：核心机制定稿与落地架构（2026-12-29）
+
+围绕上述三大前提与四个待解问题，Stage 5 最小可运行闭环已定稿并落地：
+
+1. **带外多模态注册表（`src/msub/contracts/media.py`）**：`PerceptRegistry` 存放不可变的 `MediaArtifact`（低清概览 / `1:1` 中央凹切片）与 `VectorArtifact`（共享空间向量），`SignalEnvelope.payload` 仅携带 `media_ref` / `fovea_ref` / `embedding_ref` 字符串引用，保持 `TraceLog` 与 `JSONL` 轻量且严守 `INV-1`。
+2. **被动非预测 `WorldSyncCalibrator`（`src/msub/core/world_sync.py`）**：接在容器既有的 `PreValveCalibrator` 卡口上，只做两项纯闭式算术（① 结合台上 `EFFERENCE_COPY` 的自身动作/眼动消音；② 按 `(source, percept_key)` 随 `ctx.now_ms()` 衰减恢复的短期重复疲劳）。“有目的结果落空”完全交由现有 $\kappa(t)$ 未闭合张力回弹承担，不造冗余的未来预测世界模型。
+3. **跨模态共享向量空间直觉共鸣（方案 B）**：`EmbeddingClient` 已适配阿里云百炼 `qwen3-vl-embedding`（`1024` 维图文混批）；`MemorySubsystem`、`IntentionSubsystem`、`PolicySubsystem` 与 `VisualSensorySubsystem` 共享同一向量空间，实现零 VLM 介入的跨模态联想回声、休眠意图唤醒、台下静止场景底本在 `250ms` 潜伏窗内共鸣登台，以及语义-空间注意增益场 $W(x, y, t)$。
+4. **舞台与推理流解耦 + 采样在途悬念保持（`src/msub/subsystems/reasoning/`）**：
+   - `ReasoningSubsystem` 仅在 `U >= 0.60`、`MEMORY_ECHO` / `POLICY_SIGNAL`、台上存在未闭合 $\kappa > 0$ 或推理在途时唤醒；其余感官事件静默进入 `Stage` 与 `WorkingMemoryBuffer`（零 Token 无言知觉）。
+   - 修正接力棒清零逻辑：发出 `<volition tool="gaze">x, y</volition>` 等主动采样工具时保留前序 `<thought open="1">` 的 $\kappa > 0$，直至采样回流后产生结论才交棒清零。
+   - `OpenAIStreamBackend` 按 `request.images` 动态路由：纯文本请求走 `cfg.llm`，含画面帧的广播自动路由至 `cfg.vlm`（`deepseek-flash`，显式关闭原生暗想以降低眼动延迟）。
+5. **双分辨率物理采集、闭式眼动与防自激桌面 HUD（`src/msub/vision/`）**：
+   - `oculomotor.py`：二阶临界阻尼闭式眼动模型（$C^1$ 连续无过冲）与除数归一化网格显著度检测（按容器实时 $\Theta(t)$ 分流反射扫视与琥珀色压抑缺口）。
+   - `capture.py`：Windows GDI 双分辨率抓屏（`640x360` 概览 + `1:1` 高清中央凹切片）与合成桌面测试画布 `SyntheticDesktopCanvas`。
+   - `hud_win32.py`：Win32 顶层透明穿透双色监视器（天青色视线环 / 琥珀色认知缺口框），强制设置 `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE = 0x11)` 防止截图自激。

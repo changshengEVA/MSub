@@ -96,10 +96,12 @@ msub env reset lab
 
 ## 架构与文档
 
-- **正式架构规范**：[01 号架构规范：无意识容器、`(P, U, κ, Θ)` 闭式动力学与 `INV-1 ~ INV-4`](docs/architecture/01-system-architecture.md)
-- **子系统源码手册**：[无意识容器、九大平权子系统与 `ShellGateway` 实测索引](docs/subsystems/README.md)
+- **顶层工程宪章**：[AGENTS.md（`INV-1 ~ INV-6`、第一性设计原则与工程红线）](AGENTS.md)
+- **场域与七大子系统运转机制（`docs/mechanisms/`，[统合 PDF](docs/mechanisms/msub-mechanisms-spec.pdf)）**：
+  - [00 · 认知动力场与全局舞台](docs/mechanisms/00-field.md)（统一标尺、`u_bu` + 模板共振、`(P, U, κ)` 演化、按块计载 `Θ(t)`、单一竞争广播与越线求解）
+  - [01 · 感知（文本感官边缘）](docs/mechanisms/01-sensory.md) · [02 · 记忆（情景库与实体图谱）](docs/mechanisms/02-memory.md) · [03 · 语言推理流](docs/mechanisms/03-reasoning.md) · [04 · 临时意图](docs/mechanisms/04-intention.md) · [05 · 长期倾向](docs/mechanisms/05-drive.md) · [06 · 动作与结果核对](docs/mechanisms/06-action.md) · [07 · 行为准则与安全制动](docs/mechanisms/07-policy.md)
 - **宣传片分镜剧本**：[《MSub：撤掉舞台之上的总导演》](docs/msub-promo-script.md)
-- **理论推导与演进**：[极简主体认知理论（PDF）](docs/reference/m-agent-theory-v1.pdf) · [P-U 动力学专题导读（PDF）](docs/reference/p-u-dynamics-guide.pdf) · 研究演进（[阶段一](docs/reference/stage-1.md) · [阶段二](docs/reference/stage-2.md) · [阶段三](docs/reference/stage-3.md) · [阶段四](docs/reference/stage-4.md)）
+- **历史研究记录（仅归档留存）**：`docs/reference/`（阶段演进与早期专题文档）
 - **历史归档**：原名 `M-Agent`（始于对记忆与主体连续在场的探索），早期中心化版本存档于标签 `v0.4-subject-runtime`。
 
 ---
