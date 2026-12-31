@@ -8,13 +8,14 @@ import threading
 from typing import Any
 from urllib.parse import urlsplit
 
-from msub.adapters import LabConfig, QQShellConfig
+from msub.adapters import EmbeddingClient, LabConfig, QQShellConfig
 from msub.chat.bridge import (
     DEFAULT_CHAT_CHANNEL,
     DEFAULT_CHAT_CHANNEL_DESC,
     DesktopChatBridge,
     _RemoteBrainMirror,
 )
+from msub.chat.overlay_win32 import Win32OverlayController, resolve_root_hwnd
 from msub.lab import LabServer, LabSession
 from msub.profiles import ProfileManager, discover_running_brain
 from msub.shells import GatewayShellClient, GmailShell, OneBotQQShell
@@ -123,6 +124,11 @@ class BackgroundChatRuntime:
         gateway_url: str | None = None,
         enable_qq: bool = False,
         enable_mail: bool = False,
+        enable_vision: bool = False,
+        vision_source: str | None = None,
+        camera_device: str | int | None = None,
+        vision_hud: bool = True,
+        vision_interval_ms: int = 250,
     ) -> None:
         self._config = config
         self._auto_backend = backend == "auto"
@@ -144,6 +150,11 @@ class BackgroundChatRuntime:
         self._requested_gateway_url = str(gateway_url).strip() if gateway_url else None
         self._enable_qq = bool(enable_qq)
         self._enable_mail = bool(enable_mail)
+        self._enable_vision = bool(enable_vision)
+        self._vision_source = vision_source
+        self._camera_device = camera_device
+        self._vision_hud = bool(vision_hud)
+        self._vision_interval_ms = max(50, int(vision_interval_ms))
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -159,6 +170,7 @@ class BackgroundChatRuntime:
         self.shell_client: GatewayShellClient | None = None
         self.qq_shell: OneBotQQShell | None = None
         self.mail_shell: GmailShell | None = None
+        self.vision_controller: Any = None
         self.remote: _RemoteBrainMirror | None = None
         self.bridge: DesktopChatBridge | None = None
 
@@ -242,6 +254,7 @@ class BackgroundChatRuntime:
         shell_task: asyncio.Task[None] | None = None
         qq_task: asyncio.Task[None] | None = None
         mail_task: asyncio.Task[None] | None = None
+        vision_task: asyncio.Task[None] | None = None
 
         attach_target: tuple[str, str] | None = None
         if self._requested_gateway_url or self._attach_mode == "attach_only":
@@ -407,11 +420,48 @@ class BackgroundChatRuntime:
                 self.mail_shell = mail_shell
                 mail_task = asyncio.create_task(mail_shell.run_forever())
 
+        if self._enable_vision:
+            from msub.vision import build_vision_controller, normalize_vision_source
+
+            eff_source = normalize_vision_source(
+                self._vision_source if self._vision_source is not None else self._config.vision.source
+            )
+            if not self._attached and self.session is not None:
+                vision_ctrl = build_vision_controller(
+                    self.session,
+                    self._config,
+                    source=eff_source,
+                    camera_device=self._camera_device,
+                    enable_hud=self._vision_hud,
+                    sample_interval_ms=self._vision_interval_ms,
+                )
+                self.vision_controller = vision_ctrl
+                vision_task = asyncio.create_task(vision_ctrl.run())
+            elif self._attached and self.lab_url:
+                online_sensors = await asyncio.to_thread(_probe_online_sensors, self.lab_url)
+                expected_sensor = "vision_camera" if eff_source == "camera" else "vision_desktop"
+                if expected_sensor not in online_sensors:
+                    import sys as _sys
+
+                    hint = "摄像头监视器" if eff_source == "camera" else "屏幕视觉监视器"
+                    flag = "--camera" if eff_source == "camera" else "--vision"
+                    print(
+                        f"警告：已附着的大脑未开启 {hint}；如需开启请重启大脑并加上 {flag}。",
+                        file=_sys.stderr,
+                        flush=True,
+                    )
+
         self._ready.set()
 
         try:
             await stop_event.wait()
         finally:
+            if self.vision_controller is not None:
+                self.vision_controller.stop()
+                self.vision_controller = None
+            if vision_task is not None:
+                vision_task.cancel()
+                await asyncio.gather(vision_task, return_exceptions=True)
             if self.mail_shell is not None:
                 self.mail_shell.stop()
                 self.mail_shell = None
@@ -453,16 +503,31 @@ class BackgroundChatRuntime:
             self._thread = None
 
 
-def _run_tk_fallback(bridge: DesktopChatBridge) -> int:
+def _run_tk_fallback(
+    bridge: DesktopChatBridge,
+    overlay: Win32OverlayController | None = None,
+) -> int:
     """Minimal stdlib tkinter fallback when pywebview is not installed."""
     import tkinter as tk
     from tkinter import messagebox, simpledialog
 
     root = tk.Tk()
     root.title("MSub")
-    root.geometry("460x700")
-    root.minsize(360, 480)
+    sw = max(800, root.winfo_screenwidth())
+    win_w, win_h = 360, 500
+    root.geometry(f"{win_w}x{win_h}+{max(8, sw - win_w - 16)}+36")
+    root.minsize(260, 92)
     root.configure(bg="#0b0f17")
+    if overlay is not None:
+        st0 = overlay.state()
+        root.attributes("-topmost", bool(st0["always_on_top"]))
+        root.attributes("-alpha", float(st0["opacity"]))
+        root.update_idletasks()
+        overlay.attach(
+            resolve_root_hwnd(root.winfo_id()),
+            close_callback=root.destroy,
+            position_top_right=True,
+        )
 
     init_info = bridge.get_init()
     show_inner = tk.BooleanVar(value=False)
@@ -636,10 +701,35 @@ def _run_tk_fallback(bridge: DesktopChatBridge) -> int:
 
         _refresh()
 
-    tk.Button(bar, text="清空", command=lambda: (bridge.reset_session(), items.clear(), _rerender()), relief=tk.FLAT, bg="#151c2c", fg="#94a3b8").pack(side=tk.RIGHT, padx=4, pady=6)
-    tk.Button(bar, text="内心", command=_toggle_inner, relief=tk.FLAT, bg="#151c2c", fg="#94a3b8").pack(side=tk.RIGHT, padx=4, pady=6)
+    tk.Button(bar, text="清空", command=lambda: (bridge.reset_session(), items.clear(), _rerender()), relief=tk.FLAT, bg="#151c2c", fg="#94a3b8").pack(side=tk.RIGHT, padx=2, pady=6)
+    tk.Button(bar, text="内心", command=_toggle_inner, relief=tk.FLAT, bg="#151c2c", fg="#94a3b8").pack(side=tk.RIGHT, padx=2, pady=6)
+    if overlay is not None:
+        def _toggle_tk_pass() -> None:
+            st = overlay.state()
+            nxt = not bool(st["passthrough"])
+            overlay.set_passthrough(nxt)
+            pass_btn.configure(fg="#7dd3fc" if nxt else "#94a3b8")
+
+        pass_btn = tk.Button(bar, text="穿透", command=_toggle_tk_pass, relief=tk.FLAT, bg="#151c2c", fg="#94a3b8")
+        pass_btn.pack(side=tk.RIGHT, padx=2, pady=6)
+
+        def _on_tk_alpha(val: str) -> None:
+            try:
+                v = max(0.25, min(1.0, float(val) / 100.0))
+                root.attributes("-alpha", v)
+                overlay.set_opacity(v)
+            except Exception:
+                pass
+
+        alpha_scale = tk.Scale(
+            bar, from_=25, to=100, orient=tk.HORIZONTAL, showvalue=False,
+            length=56, command=_on_tk_alpha, bg="#0f1522", troughcolor="#1e293b",
+            highlightthickness=0, bd=0,
+        )
+        alpha_scale.set(int(round(float(overlay.state()["opacity"]) * 100)))
+        alpha_scale.pack(side=tk.RIGHT, padx=2, pady=6)
     if init_info.get("profiles_enabled"):
-        tk.Button(bar, text="档位", command=_open_profiles_dialog, relief=tk.FLAT, bg="#151c2c", fg="#94a3b8").pack(side=tk.RIGHT, padx=4, pady=6)
+        tk.Button(bar, text="档位", command=_open_profiles_dialog, relief=tk.FLAT, bg="#151c2c", fg="#94a3b8").pack(side=tk.RIGHT, padx=2, pady=6)
 
     entry = tk.Entry(root, bg="#111827", fg="#e5ecf6", insertbackground="#e5ecf6", relief=tk.FLAT, font=("Microsoft YaHei UI", 10))
     entry.pack(fill=tk.X, padx=10, pady=(0, 10), ipady=6)
@@ -705,6 +795,15 @@ def run_desktop_chat(
     gateway_url: str | None = None,
     enable_qq: bool = False,
     enable_mail: bool = False,
+    enable_vision: bool = False,
+    vision_source: str | None = None,
+    camera_device: str | int | None = None,
+    vision_hud: bool = True,
+    vision_interval_ms: int = 250,
+    opacity: float = 0.82,
+    always_on_top: bool = True,
+    passthrough: bool = False,
+    ui_mode: str = "auto",
 ) -> int:
     """Launch the standalone desktop chat window as a thin shell (auto-attaching or hosting)."""
     runtime = BackgroundChatRuntime(
@@ -726,8 +825,23 @@ def run_desktop_chat(
         gateway_url=gateway_url,
         enable_qq=enable_qq,
         enable_mail=enable_mail,
+        enable_vision=enable_vision,
+        vision_source=vision_source,
+        camera_device=camera_device,
+        vision_hud=vision_hud,
+        vision_interval_ms=vision_interval_ms,
     )
     bridge = runtime.start()
+    overlay = Win32OverlayController(
+        opacity=opacity,
+        always_on_top=always_on_top,
+        passthrough=passthrough,
+        logical_width=360,
+        logical_height=500,
+        margin_right=16,
+        margin_top=36,
+    )
+    bridge.set_overlay(overlay)
     try:
         info = bridge.get_init()
         mode_str = "attached" if runtime.is_attached else "hosted"
@@ -740,24 +854,73 @@ def run_desktop_chat(
             line += "  qq=on"
         if runtime.mail_shell is not None:
             line += "  mail=on"
+        if runtime.vision_controller is not None:
+            hud_tag = "hud" if vision_hud else "headless"
+            if getattr(runtime.vision_controller, "is_camera_monitor", False):
+                line += f"  vision=camera({hud_tag})"
+            else:
+                line += f"  vision={hud_tag}"
         print(line, flush=True)
+
+        import sys as _sys
+
+        mode = str(ui_mode or "auto").strip().lower()
+        if _sys.platform == "win32" and mode in ("auto", "whisper"):
+            from msub.chat.whisper_win32 import run_edge_whisper_hud
+
+            return run_edge_whisper_hud(
+                bridge,
+                opacity=opacity,
+                always_on_top=always_on_top,
+                passthrough=passthrough,
+            )
+        if mode == "tk":
+            return _run_tk_fallback(bridge, overlay=overlay)
 
         try:
             import webview  # type: ignore[import-untyped]
         except ImportError:
-            return _run_tk_fallback(bridge)
+            if _sys.platform == "win32":
+                from msub.chat.whisper_win32 import run_edge_whisper_hud
 
-        webview.create_window(
+                return run_edge_whisper_hud(
+                    bridge,
+                    opacity=opacity,
+                    always_on_top=always_on_top,
+                    passthrough=passthrough,
+                )
+            return _run_tk_fallback(bridge, overlay=overlay)
+
+        win = webview.create_window(
             "MSub",
             html=load_chat_html(),
             js_api=bridge,
-            width=460,
-            height=700,
-            min_size=(360, 480),
+            width=360,
+            height=500,
+            min_size=(260, 76),
+            frameless=True,
+            easy_drag=False,
+            on_top=always_on_top,
+            shadow=True,
             background_color="#0B0F17",
             text_select=True,
         )
-        webview.start()
+
+        def _on_started() -> None:
+            import sys as _sys
+
+            if _sys.platform != "win32":
+                return
+            try:
+                native = getattr(win, "native", None)
+                if native is not None and hasattr(native, "Handle"):
+                    hwnd = int(native.Handle.ToInt64())
+                    overlay.attach(hwnd, close_callback=win.destroy, position_top_right=True)
+            except Exception:
+                pass
+
+        webview.start(_on_started)
         return 0
     finally:
+        overlay.stop()
         runtime.stop()

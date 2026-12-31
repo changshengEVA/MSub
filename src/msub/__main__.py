@@ -169,42 +169,125 @@ def _handle_env_command(args: argparse.Namespace) -> int:
         return 1
 
 
+def _resolve_cli_vision(
+    args: argparse.Namespace,
+    cfg: LabConfig,
+    *,
+    always_enabled: bool = False,
+) -> tuple[bool, str, str | None]:
+    """Resolve single active visual screen config ('screen' desktop or 'camera' monitor)."""
+    from msub.vision import normalize_vision_source
+
+    flag_camera = bool(getattr(args, "camera", False))
+    explicit_source = getattr(args, "vision_source", None)
+    if flag_camera and explicit_source is not None:
+        norm_explicit = normalize_vision_source(explicit_source)
+        if norm_explicit != "camera":
+            raise ValueError(
+                "--camera 与 --vision-source screen 不能同时指定（同一时刻只挂载一块视觉屏幕）。"
+            )
+    enabled = True if always_enabled else bool(
+        getattr(args, "vision", False) or flag_camera or explicit_source is not None
+    )
+    if flag_camera:
+        source = "camera"
+    elif explicit_source is not None:
+        source = normalize_vision_source(explicit_source)
+    else:
+        source = normalize_vision_source(cfg.vision.source)
+
+    raw_dev = getattr(args, "camera_device", None)
+    if raw_dev is not None and str(raw_dev).strip() != "":
+        cam_dev: str | None = str(raw_dev).strip()
+    elif cfg.vision.camera_device:
+        cam_dev = cfg.vision.camera_device
+    else:
+        cam_dev = None
+    return enabled, source, cam_dev
+
+
+def _print_camera_devices() -> int:
+    from msub.vision import list_camera_devices
+
+    devices = list_camera_devices()
+    if not devices:
+        print("未检测到可用的摄像头设备。")
+        return 0
+    print(f"检测到 {len(devices)} 个摄像头设备（默认 auto 优先选择物理摄像头）：")
+    for dev in devices:
+        kind = "虚拟" if dev.is_virtual else "物理"
+        print(f"  [{dev.index}] {dev.name}  [{kind}]")
+    return 0
+
+
 async def _run_lab(args: argparse.Namespace) -> int:
     pm: ProfileManager | None = None
     if args.data_dir:
         cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
+        backend_choice = args.backend
+        if backend_choice == "auto":
+            backend_choice = "llm" if cfg.llm is not None else "template"
         session = await LabSession.create(
             cfg,
-            backend=args.backend,
+            backend=backend_choice,
             memory=args.memory,
             data_dir=args.data_dir,
             env_path=args.env,
+            auto_backend=(args.backend == "auto"),
         )
         profile_line = f"  数据目录：  {args.data_dir}\n"
     else:
         pm = ProfileManager(args.data_root)
         info = pm.resolve_for_lab(args.env_name)
         cfg = LabConfig.load(args.env, profile_dir=info.path)
+        backend_choice = args.backend
+        if backend_choice == "auto":
+            backend_choice = "llm" if cfg.llm is not None else "template"
         session = await LabSession.create(
             cfg,
-            backend=args.backend,
+            backend=backend_choice,
             memory=args.memory,
             data_dir=info.path,
             profile_name=info.name,
             shared_gmail_dir=pm.shared_gmail_dir,
             env_path=args.env,
+            auto_backend=(args.backend == "auto"),
         )
         profile_line = f"  存档环境：  {info.name} ({info.path})\n"
+    vis_enabled, vis_source, vis_cam_dev = _resolve_cli_vision(args, cfg)
     server = LabServer(session, host=args.host, port=args.port, profile_manager=pm)
     await server.start()
     url = f"http://{args.host}:{server.bound_port}"
     ws_url = f"ws://{args.host}:{server.bound_port}/ws/shell"
+    vision_ctrl = None
+    vision_task: asyncio.Task[None] | None = None
+    if vis_enabled:
+        from msub.vision import build_vision_controller
+
+        vision_ctrl = build_vision_controller(
+            session,
+            cfg,
+            source=vis_source,
+            camera_device=vis_cam_dev,
+            enable_hud=not bool(getattr(args, "no_hud", False)),
+            sample_interval_ms=int(getattr(args, "vision_interval_ms", 250)),
+        )
+        vision_task = asyncio.create_task(vision_ctrl.run())
     print(f"MSub 实验台已启动：{url}", flush=True)
+    vis_label = "摄像头监视器" if vis_source == "camera" else "桌面视觉"
+    hud_label = "无窗口" if getattr(args, "no_hud", False) else ("小窗开启" if vis_source == "camera" else "开启")
+    vision_line = (
+        f"\n  {vis_label}：开启（HUD={hud_label}，"
+        f"间隔={getattr(args, 'vision_interval_ms', 250)}ms）"
+        if vision_ctrl is not None
+        else ""
+    )
     print(
         f"  外壳网关：  {ws_url}\n"
         f"{profile_line}"
         f"  推理流后端：{session.state_snapshot()['backend_label']}\n"
-        f"  记忆后端：  {session.state_snapshot()['memory_label']}",
+        f"  记忆后端：  {session.state_snapshot()['memory_label']}"
+        f"{vision_line}",
         flush=True,
     )
     try:
@@ -212,7 +295,73 @@ async def _run_lab(args: argparse.Namespace) -> int:
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        if vision_ctrl is not None:
+            vision_ctrl.stop()
+        if vision_task is not None:
+            vision_task.cancel()
+            await asyncio.gather(vision_task, return_exceptions=True)
         await server.close()
+    return 0
+
+
+async def _run_vision(args: argparse.Namespace) -> int:
+    from msub.vision import build_vision_controller
+
+    if getattr(args, "list_cameras", False):
+        return _print_camera_devices()
+
+    pm = ProfileManager(args.data_root)
+    info = pm.resolve_for_chat(args.env_name)
+    cfg = LabConfig.load(args.env, profile_dir=info.path)
+    _, vis_source, vis_cam_dev = _resolve_cli_vision(args, cfg, always_enabled=True)
+    backend_choice = args.backend
+    if backend_choice == "auto":
+        backend_choice = "llm" if cfg.llm is not None else "template"
+    session = await LabSession.create(
+        cfg,
+        backend=backend_choice,
+        memory=args.memory,
+        data_dir=info.path,
+        env_random=False,
+        seed_default_drive=False,
+        profile_name=info.name,
+        shared_gmail_dir=pm.shared_gmail_dir,
+        env_path=args.env,
+    )
+    if vis_source == "camera":
+        sensor_id = "vision_camera"
+        sensor_desc = "摄像头实时画面监视器屏幕"
+        channel_desc = "摄像头监视器视觉通道"
+    else:
+        sensor_id = "vision_desktop"
+        sensor_desc = "双分辨率屏幕视觉"
+        channel_desc = "桌面视觉监视通道"
+    session.set_available_channels(
+        {sensor_id: channel_desc},
+        reality_state={"modalities": ["text", "vision"], "sensors": {sensor_id: sensor_desc}},
+    )
+    ctrl = build_vision_controller(
+        session,
+        cfg,
+        source=vis_source,
+        camera_device=vis_cam_dev,
+        enable_hud=not bool(args.no_hud),
+        sample_interval_ms=args.interval_ms,
+    )
+    src_label = "摄像头监视器" if vis_source == "camera" else "桌面屏幕"
+    hud_label = "无窗口" if args.no_hud else ("小窗开启" if vis_source == "camera" else "开启")
+    print(
+        f"MSub 视觉监视器已启动（源={src_label}，档位={info.name}，HUD={hud_label}，"
+        f"间隔={args.interval_ms}ms）",
+        flush=True,
+    )
+    try:
+        await ctrl.run(duration_s=args.duration)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        ctrl.stop()
+        session.close()
     return 0
 
 
@@ -307,11 +456,38 @@ async def _run_serve(args: argparse.Namespace) -> int:
             flush=True,
         )
         mail_task = asyncio.create_task(mail_shell.run_forever())
+    vision_ctrl = None
+    vision_task: asyncio.Task[None] | None = None
+    vis_enabled, vis_source, vis_cam_dev = _resolve_cli_vision(args, cfg)
+    if vis_enabled:
+        from msub.vision import build_vision_controller
+
+        vision_ctrl = build_vision_controller(
+            session,
+            cfg,
+            source=vis_source,
+            camera_device=vis_cam_dev,
+            enable_hud=not bool(getattr(args, "no_hud", False)),
+            sample_interval_ms=int(getattr(args, "vision_interval_ms", 250)),
+        )
+        vis_label = "摄像头监视器" if vis_source == "camera" else "桌面视觉"
+        hud_label = "无窗口" if getattr(args, "no_hud", False) else ("小窗开启" if vis_source == "camera" else "开启")
+        print(
+            f"  {vis_label}：   开启（HUD={hud_label}，"
+            f"间隔={getattr(args, 'vision_interval_ms', 250)}ms）",
+            flush=True,
+        )
+        vision_task = asyncio.create_task(vision_ctrl.run())
     try:
         await server.serve_forever()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        if vision_ctrl is not None:
+            vision_ctrl.stop()
+        if vision_task is not None:
+            vision_task.cancel()
+            await asyncio.gather(vision_task, return_exceptions=True)
         if mail_shell is not None:
             mail_shell.stop()
         if mail_task is not None:
@@ -637,12 +813,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_lab = sub.add_parser("lab", help="启动本地 Web 实验台（实时观测 Python 内核）")
     p_lab.add_argument("--host", default="127.0.0.1", help="绑定地址（默认 127.0.0.1）")
     p_lab.add_argument("--port", type=int, default=8765, help="端口（默认 8765）")
-    p_lab.add_argument("--backend", choices=["template", "llm"], default="template", help="推理流后端")
+    p_lab.add_argument("--backend", choices=["auto", "template", "llm"], default="template", help="推理流后端")
     p_lab.add_argument("--memory", choices=["embedding", "keyword"], default=None, help="记忆后端（默认自动选择）")
     p_lab.add_argument("--env", default=".env", help=".env 配置文件路径")
     p_lab.add_argument("-n", "--env-name", default=None, help="指定运行的存档环境名（默认 lab 沙盒档）")
     p_lab.add_argument("--data-root", default="data", help="多档存储根目录（默认 data）")
     p_lab.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
+    p_lab.add_argument("--vision", action="store_true", help="同时启动视觉感知（默认桌面屏幕，可用 --vision-source 或 --camera 切换）")
+    p_lab.add_argument("--camera", action="store_true", help="快捷开启单路摄像头监视器屏幕（与桌面屏幕二选一）")
+    p_lab.add_argument("--vision-source", choices=["screen", "camera"], default=None, help="视觉屏幕源：screen（桌面）或 camera（摄像头监视器）")
+    p_lab.add_argument("--camera-device", "--camera-index", dest="camera_device", default=None, help="摄像头编号、名称关键词或本地视频路径（留空自动优选物理摄像头）")
+    p_lab.add_argument("--no-hud", action="store_true", help="开启视觉时隐藏桌面 HUD 或摄像头监视器小窗")
+    p_lab.add_argument("--vision-interval-ms", type=int, default=250, help="视觉外周采样间隔（毫秒，默认 250）")
 
     p_serve = sub.add_parser("serve", aliases=["gateway"], help="启动常驻大脑守护进程与 Shell Gateway (WebSocket)")
     p_serve.add_argument("--host", default="127.0.0.1", help="绑定地址（默认 127.0.0.1）")
@@ -658,6 +840,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_serve.add_argument("--mail", action="store_true", help="同时在同进程内启动 Gmail 新邮件实时感知外设壳")
     p_serve.add_argument("--chat", action="store_true", help="同时打开本地桌面聊天窗外设壳 (chat_desktop)")
     p_serve.add_argument("--chat-channel", default=DEFAULT_CHAT_CHANNEL, help="桌面聊天窗注册通道名（默认 chat_desktop）")
+    p_serve.add_argument("--vision", action="store_true", help="同时启动视觉感知（默认桌面屏幕，可用 --vision-source 或 --camera 切换）")
+    p_serve.add_argument("--camera", action="store_true", help="快捷开启单路摄像头监视器屏幕（与桌面屏幕二选一）")
+    p_serve.add_argument("--vision-source", choices=["screen", "camera"], default=None, help="视觉屏幕源：screen（桌面）或 camera（摄像头监视器）")
+    p_serve.add_argument("--camera-device", "--camera-index", dest="camera_device", default=None, help="摄像头编号、名称关键词或本地视频路径（留空自动优选物理摄像头）")
+    p_serve.add_argument("--no-hud", action="store_true", help="开启视觉时隐藏桌面 HUD 或摄像头监视器小窗")
+    p_serve.add_argument("--vision-interval-ms", type=int, default=250, help="视觉外周采样间隔（毫秒，默认 250）")
 
     p_shell = sub.add_parser("shell", help="启动去脑留体的外设壳进程（接入常驻 Shell Gateway）")
     shell_sub = p_shell.add_subparsers(dest="shell_kind")
@@ -698,6 +886,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_shell_chat.add_argument("--data-dir", default=None, help="直接指定单目录路径（覆盖多档模式）")
     p_shell_chat.add_argument("--gateway", default=None, help="覆盖大脑 Shell Gateway URL")
     p_shell_chat.add_argument("--channel", default=DEFAULT_CHAT_CHANNEL, help="注册的通道名（默认 chat_desktop）")
+    p_shell_chat.add_argument("--opacity", type=float, default=0.82, help="窗口不透明度 0.25~1.0（默认 0.82）")
+    p_shell_chat.add_argument("--passthrough", action="store_true", help="启动时开启除输入框外鼠标穿透")
+    p_shell_chat.add_argument("--ui", choices=("auto", "whisper", "webview", "tk"), default="auto", help="界面模式（默认 auto：Windows 原生侧缘微光 HUD）")
 
     p_chat = sub.add_parser("chat", help="启动独立桌面聊天窗口（默认作为 chat_desktop 壳自动附着已有大脑）")
     p_chat.add_argument("--backend", choices=["auto", "llm", "template"], default="auto", help="推理流后端（默认 auto）")
@@ -712,9 +903,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_chat.add_argument("--random-env", action="store_true", help="启用随机环境事件（聊天模式默认关闭）")
     p_chat.add_argument("--qq", action="store_true", help="若网关上尚未挂载 QQ 壳，则顺带启动 QQ 外设壳")
     p_chat.add_argument("--mail", action="store_true", help="若网关上尚未挂载邮件感知壳，则顺带启动 Gmail 实时感知壳")
+    p_chat.add_argument("--vision", action="store_true", help="同时启动视觉感知（默认桌面屏幕，可用 --vision-source 或 --camera 切换）")
+    p_chat.add_argument("--camera", action="store_true", help="快捷开启单路摄像头监视器屏幕（与桌面屏幕二选一）")
+    p_chat.add_argument("--vision-source", choices=["screen", "camera"], default=None, help="视觉屏幕源：screen（桌面）或 camera（摄像头监视器）")
+    p_chat.add_argument("--camera-device", "--camera-index", dest="camera_device", default=None, help="摄像头编号、名称关键词或本地视频路径（留空自动优选物理摄像头）")
+    p_chat.add_argument("--no-hud", action="store_true", help="开启视觉时隐藏桌面 HUD 或摄像头监视器小窗")
+    p_chat.add_argument("--vision-interval-ms", type=int, default=250, help="视觉外周采样间隔（毫秒，默认 250）")
     p_chat.add_argument("--attach", action="store_true", help="仅附着已运行的常驻大脑（找不到则报错退出）")
     p_chat.add_argument("--gateway", default=None, help="显式指定要附着的大脑 Shell Gateway URL")
     p_chat.add_argument("--channel", default=DEFAULT_CHAT_CHANNEL, help="注册的通道名（默认 chat_desktop）")
+    p_chat.add_argument("--opacity", type=float, default=0.82, help="窗口不透明度 0.25~1.0（默认 0.82）")
+    p_chat.add_argument("--passthrough", action="store_true", help="启动时开启除输入框外鼠标穿透")
+    p_chat.add_argument("--ui", choices=("auto", "whisper", "webview", "tk"), default="auto", help="界面模式（默认 auto：Windows 原生侧缘微光 HUD）")
 
     p_env = sub.add_parser("env", help="管理隔离的存档环境（类似 conda 环境）")
     env_sub = p_env.add_subparsers(dest="env_action")
@@ -775,6 +975,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_clip = sub.add_parser("clip", help="trace clip 的快捷别名：截取智能体时间段数据图像与行为报告")
     _add_clip_arguments(p_clip)
 
+    p_vision = sub.add_parser("vision", help="启动 Stage 5 单屏双分辨率视觉监视器（桌面屏幕或单路摄像头）")
+    p_vision.add_argument("--env", default=".env", help=".env 配置文件路径")
+    p_vision.add_argument("--env-name", default=None, help="存档环境名（默认当前激活档位）")
+    p_vision.add_argument("--data-root", default="data", help="多档位根目录")
+    p_vision.add_argument("--backend", choices=("auto", "template", "llm"), default="auto")
+    p_vision.add_argument("--memory", choices=("keyword", "embedding"), default=None)
+    p_vision.add_argument("--duration", type=float, default=None, help="运行时长（秒），留空持续运行")
+    p_vision.add_argument("--interval-ms", type=int, default=250, help="外周采样间隔（毫秒）")
+    p_vision.add_argument("--source", "--vision-source", dest="vision_source", choices=("screen", "camera"), default=None, help="视觉屏幕源：screen（桌面）或 camera（摄像头监视器）")
+    p_vision.add_argument("--camera", action="store_true", help="快捷切换到单路摄像头监视器屏幕")
+    p_vision.add_argument("--camera-device", "--camera-index", dest="camera_device", default=None, help="摄像头编号、名称关键词或本地视频路径（留空自动优选物理摄像头）")
+    p_vision.add_argument("--list-cameras", action="store_true", help="列出本机可用摄像头设备并退出")
+    p_vision.add_argument("--no-hud", action="store_true", help="无窗口模式（隐藏桌面双色 HUD 或摄像头监视器小窗）")
+
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(["lab"])
@@ -817,6 +1031,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if getattr(args, "chat", False):
                 if args.data_dir:
                     cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
+                    vis_enabled, vis_source, vis_cam_dev = _resolve_cli_vision(args, cfg)
                     return run_desktop_chat(
                         cfg,
                         backend=args.backend,
@@ -832,10 +1047,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         attach_mode="host_only",
                         enable_qq=bool(args.qq),
                         enable_mail=bool(args.mail),
+                        enable_vision=vis_enabled,
+                        vision_source=vis_source,
+                        camera_device=vis_cam_dev,
+                        vision_hud=not bool(args.no_hud),
+                        vision_interval_ms=args.vision_interval_ms,
                     )
                 pm = ProfileManager(args.data_root)
                 info = pm.resolve_for_chat(args.env_name)
                 cfg = LabConfig.load(args.env, profile_dir=info.path)
+                vis_enabled, vis_source, vis_cam_dev = _resolve_cli_vision(args, cfg)
                 return run_desktop_chat(
                     cfg,
                     backend=args.backend,
@@ -854,6 +1075,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     attach_mode="host_only",
                     enable_qq=bool(args.qq),
                     enable_mail=bool(args.mail),
+                    enable_vision=vis_enabled,
+                    vision_source=vis_source,
+                    camera_device=vis_cam_dev,
+                    vision_hud=not bool(args.no_hud),
+                    vision_interval_ms=args.vision_interval_ms,
                 )
             return asyncio.run(_run_serve(args))
         except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, GmailError, OSError) as exc:
@@ -879,6 +1105,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         channel=args.channel,
                         attach_mode="attach_only",
                         gateway_url=args.gateway,
+                        opacity=args.opacity,
+                        passthrough=bool(args.passthrough),
+                        ui_mode=args.ui,
                     )
                 pm = ProfileManager(args.data_root)
                 info = pm.resolve_for_chat(args.env_name)
@@ -892,6 +1121,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     channel=args.channel,
                     attach_mode="attach_only",
                     gateway_url=args.gateway,
+                    opacity=args.opacity,
+                    passthrough=bool(args.passthrough),
+                    ui_mode=args.ui,
                 )
             print("错误：请指定外设壳类型（qq、mail、chat 或 cli）", file=sys.stderr)
             return 2
@@ -905,6 +1137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode = "attach_only" if (args.attach or args.gateway) else "auto"
             if args.data_dir:
                 cfg = LabConfig.load(args.env, profile_dir=args.data_dir)
+                vis_enabled, vis_source, vis_cam_dev = _resolve_cli_vision(args, cfg)
                 return run_desktop_chat(
                     cfg,
                     backend=args.backend,
@@ -920,10 +1153,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     gateway_url=args.gateway,
                     enable_qq=bool(args.qq),
                     enable_mail=bool(args.mail),
+                    enable_vision=vis_enabled,
+                    vision_source=vis_source,
+                    camera_device=vis_cam_dev,
+                    vision_hud=not bool(args.no_hud),
+                    vision_interval_ms=args.vision_interval_ms,
+                    opacity=args.opacity,
+                    passthrough=bool(args.passthrough),
+                    ui_mode=args.ui,
                 )
             pm = ProfileManager(args.data_root)
             info = pm.resolve_for_chat(args.env_name)
             cfg = LabConfig.load(args.env, profile_dir=info.path)
+            vis_enabled, vis_source, vis_cam_dev = _resolve_cli_vision(args, cfg)
             return run_desktop_chat(
                 cfg,
                 backend=args.backend,
@@ -943,8 +1185,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gateway_url=args.gateway,
                 enable_qq=bool(args.qq),
                 enable_mail=bool(args.mail),
+                enable_vision=vis_enabled,
+                vision_source=vis_source,
+                camera_device=vis_cam_dev,
+                vision_hud=not bool(args.no_hud),
+                vision_interval_ms=args.vision_interval_ms,
+                opacity=args.opacity,
+                passthrough=bool(args.passthrough),
+                ui_mode=args.ui,
             )
         except (ValueError, FileNotFoundError, ProfileInUseError, ConnectionError, GmailError, OSError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 0
+    if args.command == "vision":
+        try:
+            return asyncio.run(_run_vision(args))
+        except (ValueError, FileNotFoundError, ProfileInUseError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 1
         except KeyboardInterrupt:

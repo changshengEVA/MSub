@@ -330,6 +330,67 @@ class DesktopChatBridge:
         self._shell_client = shell_client
         self._remote = remote
         self._local_channel = str(local_channel or DEFAULT_CHAT_CHANNEL).strip().lower() or DEFAULT_CHAT_CHANNEL
+        self._overlay: Any = None
+
+    def set_overlay(self, overlay: Any) -> None:
+        self._overlay = overlay
+
+    def get_overlay_state(self) -> dict[str, Any]:
+        if self._overlay is None:
+            return {
+                "supported": False,
+                "attached": False,
+                "opacity": 0.82,
+                "always_on_top": True,
+                "passthrough": False,
+                "collapsed": False,
+            }
+        return self._overlay.state()
+
+    def set_opacity(self, opacity: float) -> dict[str, Any]:
+        if self._overlay is None:
+            return self.get_overlay_state()
+        return self._overlay.set_opacity(opacity)
+
+    def set_always_on_top(self, enabled: bool) -> dict[str, Any]:
+        if self._overlay is None:
+            return self.get_overlay_state()
+        return self._overlay.set_always_on_top(bool(enabled))
+
+    def set_passthrough(self, enabled: bool) -> dict[str, Any]:
+        if self._overlay is None:
+            return self.get_overlay_state()
+        return self._overlay.set_passthrough(bool(enabled))
+
+    def set_collapsed(self, collapsed: bool, collapsed_height: int = 92) -> dict[str, Any]:
+        if self._overlay is None:
+            return self.get_overlay_state()
+        return self._overlay.set_collapsed(bool(collapsed), int(collapsed_height))
+
+    def set_interactive_zones(self, zones: list[list[float]]) -> dict[str, Any]:
+        if self._overlay is None:
+            return {"ok": False, "count": 0}
+        return self._overlay.set_interactive_zones(zones)
+
+    def start_drag(self) -> dict[str, Any]:
+        if self._overlay is None:
+            return {"ok": False}
+        return self._overlay.start_drag()
+
+    def start_resize(self, edge: str) -> dict[str, Any]:
+        if self._overlay is None:
+            return {"ok": False}
+        return self._overlay.start_resize(edge)
+
+    def minimize_window(self) -> dict[str, Any]:
+        if self._overlay is None:
+            return {"ok": False}
+        return self._overlay.minimize_window()
+
+    def close_window(self) -> dict[str, Any]:
+        if self._overlay is None:
+            return {"ok": False}
+        return self._overlay.close_window()
 
     def _call_on_loop(self, fn: Callable[[], Any], timeout: float = 10.0) -> Any:
         async def _runner() -> Any:
@@ -378,6 +439,7 @@ class DesktopChatBridge:
                 "now_ms": int(snap.get("now_ms", 0)),
                 "attached": self._session is None,
                 "channel": self._local_channel,
+                "overlay": self.get_overlay_state(),
             }
 
         return self._call_on_loop(_read)

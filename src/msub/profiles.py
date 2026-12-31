@@ -92,6 +92,12 @@ MSUB_CALENDAR_DEFAULT_DAYS=
 # 默认所在城市（例：成都、北京；留空时调用需显式传城市名）
 MSUB_WEATHER_DEFAULT_CITY=
 
+# --- 视觉屏幕配置（同一时刻仅挂载一块屏幕）---
+# 默认视觉源：screen（电脑桌面）或 camera（单路摄像头监视器屏幕）
+MSUB_VISION_SOURCE=
+# 摄像头设备编号或名称关键词（留空自动优先选择物理摄像头；也可填本地视频文件路径测试）
+MSUB_VISION_CAMERA=
+
 # --- 可选：仅在当前档位覆盖底层模型接口（留空继承根目录 .env）---
 # MSUB_LLM_BASE_URL=
 # MSUB_LLM_MODEL=
