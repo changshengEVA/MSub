@@ -22,3 +22,6 @@ dist/
 /.tmp/
 /backups/
 .DS_Store
+
+# Generated & reference binary PDFs (kept locally / published via Releases)
+*.pdf
