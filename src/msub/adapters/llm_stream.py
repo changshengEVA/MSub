@@ -62,33 +62,62 @@ class OpenAIStreamBackend:
         self,
         endpoint: Endpoint,
         *,
+        vlm_endpoint: Endpoint | None = None,
         temperature: float = 0.7,
         max_tokens: int = 400,
     ) -> None:
         self.endpoint = endpoint
+        self.vlm_endpoint = vlm_endpoint
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
 
-    def _build_body(self, request: GenerationRequest) -> dict[str, Any]:
+    def _select_endpoint(self, request: GenerationRequest) -> Endpoint:
+        if request.images and self.vlm_endpoint is not None:
+            return self.vlm_endpoint
+        return self.endpoint
+
+    def _build_body(self, request: GenerationRequest, endpoint: Endpoint | None = None) -> dict[str, Any]:
+        target_ep = endpoint if endpoint is not None else self._select_endpoint(request)
+        messages: list[dict[str, Any]] = [dict(m) for m in request.messages]
+        if request.images:
+            # Attach images onto the final user message using OpenAI multimodal content blocks.
+            last_user_idx = -1
+            for i in range(len(messages) - 1, -1, -1):
+                if messages[i].get("role") == "user":
+                    last_user_idx = i
+                    break
+            if last_user_idx >= 0:
+                orig_text = str(messages[last_user_idx].get("content") or "")
+                blocks: list[dict[str, Any]] = [{"type": "text", "text": orig_text}]
+                for img in request.images:
+                    label = str(img.get("label") or "").strip()
+                    if label:
+                        blocks.append({"type": "text", "text": f"[附图像：{label}]"})
+                    data_uri = str(img.get("data_uri") or "").strip()
+                    if data_uri:
+                        blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
+                messages[last_user_idx] = {"role": "user", "content": blocks}
+
         body: dict[str, Any] = {
-            "model": self.endpoint.model,
-            "messages": request.messages,
+            "model": target_ep.model,
+            "messages": messages,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
             "stream": True,
         }
-        if (urlsplit(self.endpoint.base_url).hostname or "").lower() == "api.deepseek.com":
+        if (urlsplit(target_ep.base_url).hostname or "").lower() == "api.deepseek.com":
             body["thinking"] = {"type": "disabled"}
         return body
 
     async def stream(self, request: GenerationRequest) -> AsyncIterator[str]:
+        target_ep = self._select_endpoint(request)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[object] = asyncio.Queue()
         stop_flag = threading.Event()
         resp_holder: list[Any] = []
         sentinel = object()
         body_bytes = json.dumps(
-            self._build_body(request),
+            self._build_body(request, target_ep),
             ensure_ascii=False,
             allow_nan=False,
         ).encode("utf-8")
@@ -103,16 +132,16 @@ class OpenAIStreamBackend:
             resp = None
             try:
                 req = Request(
-                    self.endpoint.base_url.rstrip("/") + "/chat/completions",
+                    target_ep.base_url.rstrip("/") + "/chat/completions",
                     data=body_bytes,
                     headers={
-                        "Authorization": "Bearer " + self.endpoint.api_key,
+                        "Authorization": "Bearer " + target_ep.api_key,
                         "Content-Type": "application/json",
                         "Accept": "text/event-stream",
                     },
                     method="POST",
                 )
-                resp = build_opener(_NoRedirect()).open(req, timeout=self.endpoint.timeout)
+                resp = build_opener(_NoRedirect()).open(req, timeout=target_ep.timeout)
                 resp_holder.append(resp)
                 while not stop_flag.is_set():
                     raw = resp.readline()

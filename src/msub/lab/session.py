@@ -20,7 +20,14 @@ from msub.adapters import (
     WebToolSuite,
 )
 from msub.contracts.clock import CancelHandle
-from msub.core import RealTimeAsyncClock, TraceLog, TraceRecord, UnconsciousContainer, ValveParams
+from msub.core import (
+    RealTimeAsyncClock,
+    TraceLog,
+    TraceRecord,
+    UnconsciousContainer,
+    ValveParams,
+    WorldSyncCalibrator,
+)
 from msub.profiles import (
     MAX_PERSONA_CHARS,
     PERSONA_FILENAME,
@@ -105,6 +112,8 @@ class LabSession:
         self._action_listeners: list[Callable[[str, dict[str, Any]], None]] = []
         self._available_channels: dict[str, str] = {}
         self._reality_state: dict[str, Any] = {}
+        self._local_modalities: list[str] = []
+        self._local_sensors: dict[str, str] = {}
         self._track_handles: list[CancelHandle] = []
         self._track_refs: dict[str, str] = {}
 
@@ -177,7 +186,10 @@ class LabSession:
         if choice == "llm":
             if self._config.llm is None:
                 raise ValueError("LLM backend requested but MSUB_LLM_* is not completely configured in .env")
-            return OpenAIStreamBackend(self._config.llm), f"LLM 流式 ({self._config.llm.model})"
+            label = f"LLM 流式 ({self._config.llm.model})"
+            if self._config.vlm is not None:
+                label = f"{label} + VLM ({self._config.vlm.model})"
+            return OpenAIStreamBackend(self._config.llm, vlm_endpoint=self._config.vlm), label
         return TemplateBackend(pace_ms=600), "占位模板（未接入 LLM）"
 
     def _resolve_memory_store(self) -> tuple[Any, str]:
@@ -204,7 +216,12 @@ class LabSession:
             self.trace.subscribe(listener)
 
         self.text_sensory = TextSensorySubsystem()
-        self.visual_sensory = VisualSensorySubsystem()
+        vis_embedder = (
+            EmbeddingClient(self._config.embedding, dimensions=self._config.embedding_dimensions)
+            if self._config.embedding is not None
+            else None
+        )
+        self.visual_sensory = VisualSensorySubsystem(embedder=vis_embedder)
         self.auditory_sensory = AuditorySensorySubsystem()
         self.archive = SqliteMarkdownArchiveStore(
             self._data_dir / "memory" / "archive.sqlite",
@@ -230,6 +247,7 @@ class LabSession:
             if self._explicit_persona is not None
             else load_persona_from_dir(self._data_dir, fallback_root=self._fallback_persona_root)
         )
+        self._reality_state = self._merge_local_reality(self._reality_state)
         self.reasoning = ReasoningSubsystem(
             backend_impl,
             persona=resolved_persona,
@@ -263,6 +281,7 @@ class LabSession:
             conflict_judge=conflict_judge,
             reality_state=self._reality_state,
             path=self._data_dir / "memory" / "policies.json",
+            wall_clock=lambda: int(time.time() * 1000),
         )
         self.drive = DriveSubsystem(scorer=scorer, judge=judge)
 
@@ -323,6 +342,7 @@ class LabSession:
 
         weather_tool = WeatherTool(self._config.weather, sleep=self.clock.sleep)
         self.action.register_tool("weather", weather_tool.query)
+        self.action.register_tool("gaze", self.visual_sensory.handle_gaze_tool)
 
         self.container = UnconsciousContainer(
             self.clock,
@@ -338,6 +358,7 @@ class LabSession:
                 self.action,
             ],
             params=ValveParams(),
+            calibrator=WorldSyncCalibrator(),
             trace=self.trace,
         )
 
@@ -417,6 +438,90 @@ class LabSession:
 
         return _unsub
 
+    @property
+    def local_modalities(self) -> tuple[str, ...]:
+        return tuple(self._local_modalities)
+
+    @property
+    def local_sensors(self) -> dict[str, str]:
+        return dict(self._local_sensors)
+
+    def _merge_local_reality(self, raw: Mapping[str, Any] | None) -> dict[str, Any]:
+        merged: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {}
+        if self._local_modalities:
+            mods: list[str] = []
+            raw_mods = merged.get("modalities")
+            if isinstance(raw_mods, (list, tuple)):
+                for m in raw_mods:
+                    cm = str(m or "").strip().lower()
+                    if cm and cm not in mods:
+                        mods.append(cm)
+            for lm in self._local_modalities:
+                if lm not in mods:
+                    mods.append(lm)
+            merged["modalities"] = mods
+        if self._local_sensors:
+            sensors = dict(merged.get("sensors")) if isinstance(merged.get("sensors"), Mapping) else {}
+            for sid, desc in self._local_sensors.items():
+                if sid not in sensors or (not sensors[sid] and desc):
+                    sensors[sid] = desc
+            merged["sensors"] = dict(sorted(sensors.items()))
+        return merged
+
+    def _push_reality_state(self) -> None:
+        if hasattr(self, "reasoning") and hasattr(self.reasoning, "set_reality_state"):
+            self.reasoning.set_reality_state(self._reality_state)
+        if hasattr(self, "policy") and hasattr(self.policy, "set_reality_state"):
+            self.policy.set_reality_state(self._reality_state)
+
+    def register_local_sensor(
+        self,
+        sensor_id: str,
+        description: str,
+        *,
+        modality: str = "vision",
+    ) -> None:
+        sid = str(sensor_id or "").strip().lower()
+        mod = str(modality or "").strip().lower()
+        if sid:
+            self._local_sensors[sid] = str(description or "").strip()
+        if mod and mod not in self._local_modalities:
+            self._local_modalities.append(mod)
+        self._reality_state = self._merge_local_reality(self._reality_state)
+        self._push_reality_state()
+
+    def unregister_local_sensor(
+        self,
+        sensor_id: str,
+        *,
+        modality: str | None = None,
+    ) -> None:
+        sid = str(sensor_id or "").strip().lower()
+        removed_sensor = self._local_sensors.pop(sid, None)
+        removed_mod = False
+        if modality is not None:
+            cm = str(modality or "").strip().lower()
+            if cm in self._local_modalities:
+                self._local_modalities.remove(cm)
+                removed_mod = True
+        if removed_sensor is not None or removed_mod:
+            updated = dict(self._reality_state)
+            if isinstance(updated.get("sensors"), Mapping):
+                new_s = {k: v for k, v in updated["sensors"].items() if k != sid}
+                if new_s:
+                    updated["sensors"] = new_s
+                else:
+                    updated.pop("sensors", None)
+            if removed_mod and isinstance(updated.get("modalities"), (list, tuple)):
+                cm = str(modality or "").strip().lower()
+                new_m = [m for m in updated["modalities"] if str(m or "").strip().lower() != cm]
+                if new_m:
+                    updated["modalities"] = new_m
+                else:
+                    updated.pop("modalities", None)
+            self._reality_state = self._merge_local_reality(updated)
+            self._push_reality_state()
+
     def set_available_channels(
         self,
         channels: Mapping[str, str] | None,
@@ -431,12 +536,12 @@ class LabSession:
                     normalized[ck] = str(v or "").strip()
         self._available_channels = normalized
         if reality_state is not None:
-            self._reality_state = dict(reality_state)
+            self._reality_state = self._merge_local_reality(reality_state)
+        elif self._local_modalities or self._local_sensors:
+            self._reality_state = self._merge_local_reality(self._reality_state)
         self.reasoning.set_available_channels(self._available_channels)
-        if reality_state is not None and hasattr(self.reasoning, "set_reality_state"):
-            self.reasoning.set_reality_state(self._reality_state)
-        if reality_state is not None and hasattr(self, "policy"):
-            self.policy.set_reality_state(self._reality_state)
+        if reality_state is not None or self._local_modalities or self._local_sensors:
+            self._push_reality_state()
 
     def state_snapshot(self) -> dict[str, Any]:
         return {

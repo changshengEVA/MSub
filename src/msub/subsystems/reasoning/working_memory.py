@@ -11,12 +11,24 @@ from msub.contracts.signals import BroadcastPacket, SignalKind
 _PLACEHOLDER_TOKEN_RE = re.compile(
     r"\[(?:动画表情|图片|QQ表情|表情|语音消息|视频消息|卡片/转发消息|文件(?::[^\]]*)?)\]"
 )
+_QUOTE_PREFIX_RE = re.compile(r"^(?:\[引用「.*?」\]\s*)+")
 _TRIM_PUNCT_RE = re.compile(r"[\s，。！？、；：:,.!?;…·\-—]+")
+_LEADING_ENV_TAG_RE = re.compile(r"^[（(][^）)]{1,24}[）)]\s*")
+_NUMBER_SEQ_RE = re.compile(r"\d+(?:\.\d+)?")
+_SIG_STRIP_RE = re.compile(r"[\s，。！？、；：:,.!?;…·\-—（）()\[\]{}<>]+")
+
+
+def _env_structural_signature(text: str) -> str:
+    """Collapse coordinates/numbers and punctuation to detect consecutive ambient env churn."""
+    s = _LEADING_ENV_TAG_RE.sub("", str(text or "").strip())
+    s = _NUMBER_SEQ_RE.sub("#", s)
+    s = _SIG_STRIP_RE.sub("", s).lower()
+    return s
 
 
 def is_low_info_placeholder(text: str, *, has_media: bool = False) -> bool:
     """Return True when text consists solely of media/sticker placeholders."""
-    clean = str(text or "").strip()
+    clean = _QUOTE_PREFIX_RE.sub("", str(text or "").strip()).strip()
     if not clean:
         return bool(has_media)
     tokens = _PLACEHOLDER_TOKEN_RE.findall(clean)
@@ -119,6 +131,10 @@ class WorkingMemoryItem:
             ch = self.channel_label or self.channel_key or "外界"
             return f"[{age} · {ch}] 连续 {self.folded_count} 条动画表情/图片"
 
+        if self.status == "env_folded" and self.folded_count > 1:
+            ch = self.channel_label or self.channel_key or "环境"
+            return f"[{age} · {ch}] 连续 {self.folded_count} 次环境动静（最新：{self.text}）"
+
         ch = self.channel_label or self.channel_key or "外界"
         if self.speaker:
             return f"[{age} · {ch} · {self.speaker}] {self.text}"
@@ -215,6 +231,28 @@ class WorkingMemoryBuffer:
                     prev_ch.speaker = ""
                     self._prune(now_ms)
                     return
+
+            if stim_kind == "env" and not speaker:
+                prev_ch = self._last_on_channel(ch_key)
+                if (
+                    prev_ch is not None
+                    and prev_ch.kind == SignalKind.SENSORY_ONSET
+                    and not prev_ch.is_placeholder
+                    and not prev_ch.speaker
+                ):
+                    cur_sig = _env_structural_signature(text)
+                    prev_sig = _env_structural_signature(prev_ch.text)
+                    same_text = _truncate(text, 180) == prev_ch.text
+                    same_struct = len(cur_sig) >= 4 and cur_sig == prev_sig
+                    if same_text or same_struct:
+                        prev_ch.folded_count += 1
+                        prev_ch.timestamp_ms = now_ms
+                        prev_ch.signal_id = focus.signal_id
+                        prev_ch.folded_ids.add(focus.signal_id)
+                        prev_ch.text = _truncate(text, 120)
+                        prev_ch.status = "env_folded"
+                        self._prune(now_ms)
+                        return
 
             item = WorkingMemoryItem(
                 seq=self._next_seq(),

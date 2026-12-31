@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from msub.contracts.clock import RuntimeContext
+from msub.contracts.media import DEFAULT_PERCEPT_REGISTRY, PerceptRegistry
 from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind
 from msub.subsystems.base import BaseSubsystem
 from msub.subsystems.resolution import (
@@ -17,6 +18,7 @@ from msub.subsystems.resolution import (
     RuleClosureJudge,
     RuleIntentionExtractor,
     has_intention_hint,
+    score_with_optional_vector,
 )
 
 _CUE_SPLIT_RE = re.compile(r"[\s、,，]+")
@@ -68,11 +70,14 @@ class IntentionSubsystem(BaseSubsystem):
         scorer: RelevanceScorer | None = None,
         judge: ClosureJudge | None = None,
         extractor: IntentionExtractor | None = None,
+        percept_registry: PerceptRegistry = DEFAULT_PERCEPT_REGISTRY,
     ) -> None:
         super().__init__(name)
         self._scorer: RelevanceScorer = scorer if scorer is not None else KeywordRelevanceScorer()
         self._judge: ClosureJudge = judge if judge is not None else RuleClosureJudge()
         self._extractor: IntentionExtractor = extractor if extractor is not None else RuleIntentionExtractor()
+        self._percept_registry = percept_registry
+        self._progress_echoes: dict[str, str] = {}
 
     def add(
         self,
@@ -144,25 +149,75 @@ class IntentionSubsystem(BaseSubsystem):
         env = self._store.get(signal_id)
         if env is None:
             return False
+        old_echo = self._progress_echoes.pop(signal_id, None)
+        if old_echo is not None:
+            self._store.remove(old_echo)
         if env.kappa == 0.0:
             return True
         env.kappa = 0.0
         self.ctx.notify_signal_changed()
         return True
 
-    def refresh(self, signal_id: str, *, progress: str | None = None, echo_to_stage: bool = False) -> bool:
+    def _emit_progress_echo(
+        self,
+        parent: SignalEnvelope,
+        *,
+        anchor_signal_id: str | None,
+        now_ms: int,
+    ) -> None:
+        old_echo = self._progress_echoes.pop(parent.signal_id, None)
+        if old_echo is not None:
+            self._store.remove(old_echo)
+        eff_anchor = anchor_signal_id
+        if not eff_anchor:
+            _, stage_items = self.ctx.sample_stage()
+            root_item = next((it for it in stage_items if it.anchor_id is None), None)
+            if root_item is not None:
+                eff_anchor = root_item.signal_id
+        if not eff_anchor:
+            return
+        parent_payload = dict(parent.payload) if isinstance(parent.payload, Mapping) else {}
+        echo_payload: dict[str, Any] = {
+            "text": str(parent_payload.get("text") or ""),
+            "goal": str(parent_payload.get("goal") or parent_payload.get("text") or ""),
+            "progress": str(parent_payload.get("progress") or ""),
+            "is_progress_echo": True,
+            "parent_intention_id": parent.signal_id,
+        }
+        echo_env = self.emit(
+            SignalKind.EPISODIC_INTENTION,
+            echo_payload,
+            p0=0.80,
+            u0=0.0,
+            tau_p_ms=30_000.0,
+            tau_r_ms=1000.0,
+            kappa=0.0,
+            anchor_id=eff_anchor,
+            onset_ms=now_ms,
+            notify=False,
+        )
+        self._progress_echoes[parent.signal_id] = echo_env.signal_id
+
+    def refresh(
+        self,
+        signal_id: str,
+        *,
+        progress: str | None = None,
+        echo_to_stage: bool = False,
+        anchor_signal_id: str | None = None,
+    ) -> bool:
         env = self._store.get(signal_id)
         if env is None or env.kappa <= 0.0:
             return False
         now = self.ctx.now_ms()
         if progress:
-            self._apply_progress(env, progress, now, echo_to_stage=echo_to_stage)
+            self._apply_progress(env, progress, now)
         else:
             env.onset_ms = now
             env.last_fired_ms = now
             env.fired_count = max(1, env.fired_count)
-            if echo_to_stage:
-                env.stage_onset_ms = now
+        if echo_to_stage:
+            self._emit_progress_echo(env, anchor_signal_id=anchor_signal_id, now_ms=now)
         self.ctx.notify_signal_changed()
         return True
 
@@ -171,8 +226,6 @@ class IntentionSubsystem(BaseSubsystem):
         env: SignalEnvelope,
         summary: str,
         now_ms: int,
-        *,
-        echo_to_stage: bool = True,
     ) -> None:
         clean_sum = str(summary or "").strip()
         payload = dict(env.payload) if isinstance(env.payload, Mapping) else {}
@@ -189,8 +242,6 @@ class IntentionSubsystem(BaseSubsystem):
         env.onset_ms = now_ms
         env.last_fired_ms = now_ms
         env.fired_count = max(1, env.fired_count)
-        if echo_to_stage:
-            env.stage_onset_ms = now_ms
 
     @staticmethod
     def _normalize_goal(text: str) -> str:
@@ -270,8 +321,12 @@ class IntentionSubsystem(BaseSubsystem):
 
         if focus.kind not in _LISTEN_KINDS or focus.source == self._name:
             return
+        if bool(focus_payload.get("is_progress_echo")):
+            return
         focus_text = str(focus_payload.get("text", "")).strip()
-        if not focus_text:
+        emb_ref = str(focus_payload.get("embedding_ref") or "").strip()
+        cand_vec = self._percept_registry.get_vector(emb_ref) if emb_ref else None
+        if not focus_text and cand_vec is None:
             return
 
         candidates = [
@@ -286,7 +341,8 @@ class IntentionSubsystem(BaseSubsystem):
             if env.kappa > 0.0 and env.signal_id not in cue_triggered_ids
         ]
         can_intake = (
-            focus.kind in _INTAKE_KINDS
+            bool(focus_text)
+            and focus.kind in _INTAKE_KINDS
             and not is_tool_request
             and not is_tool_or_work_return
             and not bool(focus_payload.get("withdrawn"))
@@ -295,7 +351,7 @@ class IntentionSubsystem(BaseSubsystem):
         if not candidates and not can_intake:
             return
 
-        # 2. Autonomous intake, progress refresh (+ quiet stage echo), and closure.
+        # 2. Autonomous intake, progress refresh (+ quiet stage echo), vector cue ignition, and closure.
         async def _evaluate_progress_closure_and_intake() -> None:
             changed = False
             matched_existing = False
@@ -305,10 +361,40 @@ class IntentionSubsystem(BaseSubsystem):
                 env = self._store.get(sid)
                 if env is None or env.kappa <= 0.0:
                     continue
-                rel = await self._scorer.score(concern_text, focus_text)
+                rel = await score_with_optional_vector(
+                    self._scorer, concern_text, focus_text, cand_vec
+                )
                 if rel < self._scorer.threshold:
                     continue
                 matched_existing = True
+
+                # Cross-modal vector cue ignition for dormant/waiting off-stage intentions.
+                if (
+                    focus.kind == SignalKind.SENSORY_ONSET
+                    and not is_tool_or_work_return
+                    and cand_vec is not None
+                    and env.last_fired_ms is not None
+                    and rel >= max(0.50, self._scorer.threshold)
+                ):
+                    t_now = ctx.now_ms()
+                    env.last_fired_ms = None
+                    env.onset_ms = t_now
+                    env.u0 = 0.80
+                    env.kappa = max(env.kappa, 0.45)
+                    changed = True
+                    self._record_trace(
+                        "DIAG_INTENTION_DECISION",
+                        t_now,
+                        {
+                            "action": "vector_cue_triggered",
+                            "signal_id": sid,
+                            "goal": concern_text,
+                            "relevance": round(float(rel), 4),
+                            "focus_id": focus.signal_id,
+                            "broadcast_id": int(packet.broadcast_id),
+                        },
+                    )
+                    continue
 
                 if (
                     focus.kind in _CLOSURE_KINDS
@@ -332,6 +418,9 @@ class IntentionSubsystem(BaseSubsystem):
                         env = self._store.get(sid)
                         if env is not None and env.kappa > 0.0:
                             env.kappa = 0.0
+                            old_echo = self._progress_echoes.pop(sid, None)
+                            if old_echo is not None:
+                                self._store.remove(old_echo)
                             changed = True
                         continue
 
@@ -340,7 +429,8 @@ class IntentionSubsystem(BaseSubsystem):
                     if env is not None and env.kappa > 0.0:
                         t_now = ctx.now_ms()
                         summary = _format_progress_summary(focus.kind, focus_payload, focus_text)
-                        self._apply_progress(env, summary, t_now, echo_to_stage=True)
+                        self._apply_progress(env, summary, t_now)
+                        self._emit_progress_echo(env, anchor_signal_id=focus.signal_id, now_ms=t_now)
                         changed = True
 
             # Autonomous intake only on non-tool-return, non-withdrawn intake broadcasts.

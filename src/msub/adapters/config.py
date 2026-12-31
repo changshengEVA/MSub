@@ -437,6 +437,26 @@ class WeatherConfig:
 
 
 @dataclass(frozen=True)
+class VisionConfig:
+    """Single active visual screen configuration ('screen' desktop or 'camera' monitor)."""
+
+    source: str = "screen"
+    camera_device: str = ""
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, str]) -> VisionConfig:
+        raw_src = _cfg_val(values, "VISION_SOURCE").lower()
+        if raw_src in ("camera", "monitor", "webcam"):
+            source = "camera"
+        else:
+            source = "screen"
+        return cls(
+            source=source,
+            camera_device=_cfg_val(values, "VISION_CAMERA"),
+        )
+
+
+@dataclass(frozen=True)
 class LabConfig:
     """Optional real-model, Gmail, and shell configuration; missing entries degrade cleanly."""
 
@@ -453,6 +473,7 @@ class LabConfig:
     web: WebToolsConfig = field(default_factory=WebToolsConfig)
     calendar: CalendarConfig = field(default_factory=CalendarConfig)
     weather: WeatherConfig = field(default_factory=WeatherConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
 
     def __post_init__(self) -> None:
         if type(self.embedding_dimensions) is not int or not 1 <= self.embedding_dimensions <= 4096:
@@ -540,6 +561,7 @@ class LabConfig:
             web=WebToolsConfig.from_values(values),
             calendar=CalendarConfig.from_values(values),
             weather=WeatherConfig.from_values(values),
+            vision=VisionConfig.from_values(values),
         )
 
     def public(self) -> dict[str, object]:
@@ -575,6 +597,10 @@ class LabConfig:
             },
             "weather": {
                 "default_city": self.weather.default_city,
+            },
+            "vision": {
+                "source": self.vision.source,
+                "camera_device": self.vision.camera_device,
             },
             "qq": {
                 "ws_url": self.qq.ws_url,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -410,9 +411,17 @@ def test_intention_autonomous_intake_progress_echo_and_closure() -> None:
     i_env = live_intents[0]
     assert "找找对应文献" in i_env.payload["goal"]
     assert i_env.payload["progress"] != ""
-    # Progress echo placed it quietly onto Stage so the consciousness stream sees it.
-    assert i_env.stage_onset_ms is not None
-    assert presence(i_env, clock.now_ms()) > P_MIN
+    # Parent intention stays off-stage (no backdoor stage_onset_ms); a companion progress echo sits on Stage.
+    assert i_env.stage_onset_ms is None
+    echo_envs = [
+        e for e in intention.observe_envelopes(clock.now_ms())
+        if e.payload.get("is_progress_echo") is True
+        and e.payload.get("parent_intention_id") == i_env.signal_id
+    ]
+    assert len(echo_envs) == 1
+    assert echo_envs[0].anchor_id is not None
+    assert echo_envs[0].stage_onset_ms is not None
+    assert presence(echo_envs[0], clock.now_ms()) > P_MIN
     assert len(backend.requests) >= 2
 
     # Next broadcast sees the echoed intention with its latest progress right on Stage.
@@ -650,3 +659,103 @@ def test_policy_persistence_across_restart_and_extended_cooling_window(tmp_path:
     p5 = PolicySubsystem(path=p_file)
     UnconsciousContainer(clock5, [p5])
     assert [e for e in p5.observe_envelopes(clock5.now_ms()) if e.kappa > 0.0] == []
+
+
+def test_policy_experience_not_persisted_and_constraint_wall_clock_decay(tmp_path: Path) -> None:
+    p_file = tmp_path / "memory" / "policies.json"
+    wall_ms = [1_700_000_000_000]
+
+    def _wall() -> int:
+        return wall_ms[0]
+
+    # 1. Transient delivery_error creates in-session experience ban, yet is NOT persisted to disk.
+    clock1 = VirtualClock(78_000_000)
+    s1 = TextSensorySubsystem()
+    backend1 = _ScriptedBackend([
+        '<thought>尝试群里说话。</thought><volition channel="im_qq_g897265756">测试群发言</volition>',
+        "<thought>通道受阻，保持沉默。</thought>",
+    ])
+    cons1 = ReasoningSubsystem(backend1, startup_latency_ms=0)
+    p1 = PolicySubsystem(path=p_file, wall_clock=_wall)
+    action1 = ActionSubsystem()
+    UnconsciousContainer(clock1, [s1, cons1, p1, action1])
+
+    s1.ingest(
+        "（系统反馈）发往 im_qq_g897265756 的外显消息未送达：result 120",
+        stimulus_kind="system",
+        origin="im_qq_g897265756",
+        extra_payload={
+            "delivery_error": True,
+            "failed_channel": "im_qq_g897265756",
+            "failure_reason": "result 120",
+        },
+    )
+    clock1.advance_to(78_001_000)
+    assert any(e["kind"] == "experience" and e["scope_channel"] == "im_qq_g897265756" for e in p1.export_experiences())
+    assert not p_file.is_file() or json.loads(p_file.read_text(encoding="utf-8"))["policies"] == []
+
+    # In-session group speech must still be vetoed by the live in-memory experience.
+    s1.ingest(
+        "在吗",
+        stimulus_kind="dialog",
+        origin="im_qq_g897265756",
+        extra_payload={"platform": "qq", "channel_scope": "group", "sender_name": "群友", "sender_role": "member", "mentioned_self": True},
+    )
+    clock1.advance_to(78_004_000)
+    assert len(action1.outputs) == 0
+
+    # Even if a stale policies.json on disk contains an experience, restart must skip it.
+    stale_payload = {
+        "version": 1,
+        "saved_sim_ms": 78_125_875,
+        "saved_wall_ms": wall_ms[0],
+        "policies": [
+            {
+                "rule": "通道 im_qq_g897265756 暂不可用",
+                "scope_channel": "im_qq_g897265756",
+                "action_ban": "speak",
+                "kind": "experience",
+                "kappa": 0.05,
+                "tau_kappa_ms": 1_800_000.0,
+            }
+        ],
+    }
+    p_file.parent.mkdir(parents=True, exist_ok=True)
+    p_file.write_text(json.dumps(stale_payload, ensure_ascii=False), encoding="utf-8")
+
+    clock_r = VirtualClock(78_000_000)
+    p_r = PolicySubsystem(path=p_file, wall_clock=_wall)
+    UnconsciousContainer(clock_r, [p_r])
+    assert [e for e in p_r.observe_envelopes(clock_r.now_ms()) if e.kappa > 0.0] == []
+
+    # 2. Owner constraint persists with saved_wall_ms and decays accurately across wall-clock restart.
+    s1.ingest(
+        "等下别在群里说话",
+        stimulus_kind="dialog",
+        origin="im_qq",
+        extra_payload={"platform": "qq", "channel_scope": "private", "sender_name": "主人", "sender_role": "owner"},
+    )
+    clock1.advance_to(78_005_000)
+    saved = json.loads(p_file.read_text(encoding="utf-8"))
+    assert saved["saved_wall_ms"] == wall_ms[0]
+    assert len(saved["policies"]) == 1
+    assert saved["policies"][0]["kind"] == "constraint"
+    base_k = float(saved["policies"][0]["kappa"])
+    tau_k = float(saved["policies"][0]["tau_kappa_ms"])
+
+    # Restart sim clock back to 0 (< saved_sim_ms) while wall clock advances 3h.
+    wall_ms[0] += 3 * 3_600_000
+    clock2 = VirtualClock(0)
+    p2 = PolicySubsystem(path=p_file, wall_clock=_wall)
+    UnconsciousContainer(clock2, [p2])
+    restored = [e for e in p2.observe_envelopes(clock2.now_ms()) if e.kappa > 0.0]
+    assert len(restored) == 1
+    expected_k = base_k * math.exp(-(3 * 3_600_000) / tau_k)
+    assert abs(restored[0].kappa - expected_k) < 1e-6
+
+    # Restart after 100h wall clock -> constraint expires completely.
+    wall_ms[0] += 97 * 3_600_000
+    clock3 = VirtualClock(0)
+    p3 = PolicySubsystem(path=p_file, wall_clock=_wall)
+    UnconsciousContainer(clock3, [p3])
+    assert [e for e in p3.observe_envelopes(clock3.now_ms()) if e.kappa > 0.0] == []

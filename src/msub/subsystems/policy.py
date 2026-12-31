@@ -1,7 +1,7 @@
 """PolicySubsystem: dormant behavioral constraints and short-term avoidance experiences."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import json
 import math
@@ -14,10 +14,15 @@ from urllib.parse import urlsplit
 from msub.adapters.config import Endpoint
 from msub.adapters.http_json import post_json
 from msub.contracts.clock import RuntimeContext
+from msub.contracts.media import DEFAULT_PERCEPT_REGISTRY
 from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind
 from msub.core.dynamics import P_MIN, kappa_at
 from msub.subsystems.base import BaseSubsystem
-from msub.subsystems.resolution import KeywordRelevanceScorer, RelevanceScorer
+from msub.subsystems.resolution import (
+    KeywordRelevanceScorer,
+    RelevanceScorer,
+    score_with_optional_vector,
+)
 
 # Strictly between P_MIN (0.02) and U_floor (0.12) so dormant rules persist without self-firing
 # and never block IDLE_SLEEP.
@@ -512,6 +517,7 @@ class PolicySubsystem(BaseSubsystem):
         refractory_ms: int = DEFAULT_REFRACTORY_MS,
         reality_state: Mapping[str, Any] | None = None,
         path: str | Path | None = None,
+        wall_clock: Callable[[], int] | None = None,
     ) -> None:
         super().__init__(name)
         self._scorer: RelevanceScorer = scorer if scorer is not None else KeywordRelevanceScorer()
@@ -524,6 +530,7 @@ class PolicySubsystem(BaseSubsystem):
             dict(reality_state) if isinstance(reality_state, Mapping) else {}
         )
         self._path: Path | None = Path(path) if path is not None else None
+        self._wall_clock: Callable[[], int] | None = wall_clock
         self._loaded_from_disk: bool = False
         self._last_intervened_ms: dict[str, int] = {}
         self._archive_hits: dict[str, dict[str, Any]] = {}
@@ -546,11 +553,10 @@ class PolicySubsystem(BaseSubsystem):
                 continue
             ep = env.payload if isinstance(env.payload, Mapping) else {}
             clean_kind = "experience" if str(ep.get("kind") or "") == "experience" else "constraint"
-            default_tau = (
-                DEFAULT_EXPERIENCE_TAU_KAPPA_MS
-                if clean_kind == "experience"
-                else DEFAULT_CONSTRAINT_TAU_KAPPA_MS
-            )
+            if clean_kind == "experience":
+                # Transient delivery-failure circuit breakers are session-only and never persisted.
+                continue
+            default_tau = DEFAULT_CONSTRAINT_TAU_KAPPA_MS
             items.append(
                 {
                     "rule": str(ep.get("rule") or ""),
@@ -566,11 +572,13 @@ class PolicySubsystem(BaseSubsystem):
                     "tau_kappa_ms": float(default_tau if env.tau_kappa_ms is None else env.tau_kappa_ms),
                 }
             )
-        payload = {
+        payload: dict[str, Any] = {
             "version": 1,
             "saved_sim_ms": int(now_ms),
             "policies": items,
         }
+        if self._wall_clock is not None:
+            payload["saved_wall_ms"] = int(self._wall_clock())
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(self._path.suffix + ".tmp")
@@ -592,6 +600,7 @@ class PolicySubsystem(BaseSubsystem):
         if not isinstance(raw_items, list):
             return
         saved_sim_ms = data.get("saved_sim_ms")
+        saved_wall_ms = data.get("saved_wall_ms")
         now = self.ctx.now_ms()
         for item in raw_items:
             if not isinstance(item, Mapping):
@@ -603,27 +612,35 @@ class PolicySubsystem(BaseSubsystem):
             clean_type = str(item.get("scope_type") or "").strip().lower() or None
             clean_ban = "speak" if str(item.get("action_ban") or "").strip().lower() == "speak" else "general"
             clean_kind = "experience" if str(item.get("kind") or "").strip().lower() == "experience" else "constraint"
+            if clean_kind == "experience":
+                # Never resurrect stale transient delivery-failure experiences from disk.
+                continue
             raw_cues = item.get("trigger_cues") or ()
             cues = list(dict.fromkeys(str(c).strip() for c in raw_cues if str(c).strip()))
             hit_count = max(0, int(item.get("hit_count", 0)))
             source_origin = str(item.get("source_origin") or "")
             authority = str(item.get("authority") or "")
             raw_k = max(0.0, min(0.11, float(item.get("kappa", DEFAULT_LATENT_KAPPA))))
-            default_tau = (
-                DEFAULT_EXPERIENCE_TAU_KAPPA_MS
-                if clean_kind == "experience"
-                else DEFAULT_CONSTRAINT_TAU_KAPPA_MS
-            )
+            default_tau = DEFAULT_CONSTRAINT_TAU_KAPPA_MS
             tau_k = float(item.get("tau_kappa_ms", default_tau))
-            if isinstance(saved_sim_ms, (int, float)) and now >= int(saved_sim_ms):
+            if self._wall_clock is not None and isinstance(saved_wall_ms, (int, float)):
+                dt_wall = max(0, int(self._wall_clock()) - int(saved_wall_ms))
+                decayed_k = raw_k * math.exp(-dt_wall / tau_k) if tau_k > 0.0 else 0.0
+                if decayed_k <= P_MIN:
+                    continue
+                onset_ms = now
+                emit_k = decayed_k
+            elif isinstance(saved_sim_ms, (int, float)) and now >= int(saved_sim_ms):
                 onset_ms = int(saved_sim_ms)
                 decayed_k = raw_k * math.exp(-(now - onset_ms) / tau_k) if tau_k > 0.0 else 0.0
                 if decayed_k <= P_MIN:
                     continue
+                emit_k = raw_k
             else:
                 onset_ms = now
                 if raw_k <= P_MIN:
                     continue
+                emit_k = raw_k
             payload: dict[str, Any] = {
                 "text": f"（准则提醒）{clean_rule}",
                 "rule": clean_rule,
@@ -643,7 +660,7 @@ class PolicySubsystem(BaseSubsystem):
                 u0=0.0,
                 tau_p_ms=20_000.0,
                 tau_r_ms=1_000.0,
-                kappa=raw_k,
+                kappa=emit_k,
                 tau_kappa_ms=tau_k,
                 stage_onset_ms=None,
                 onset_ms=onset_ms,
@@ -1069,7 +1086,11 @@ class PolicySubsystem(BaseSubsystem):
                     cue_hit = any(str(cue) and str(cue) in focus_text for cue in cues)
                     if not cue_hit:
                         rule_txt = str(ep.get("rule") or "")
-                        rel = await self._scorer.score(rule_txt, focus_text)
+                        emb_ref = str(payload.get("embedding_ref") or "").strip()
+                        cand_vec = DEFAULT_PERCEPT_REGISTRY.get_vector(emb_ref) if emb_ref else None
+                        rel = await score_with_optional_vector(
+                            self._scorer, rule_txt, focus_text, cand_vec
+                        )
                         if rel < self._scorer.threshold:
                             continue
 

@@ -520,3 +520,278 @@ def test_persona_injection_preserves_protocol_and_zero_theta_inflation() -> None
     sys_msg2 = backend.requests[1].messages[0]["content"]
     assert "冷静干练，直击重点。" in sys_msg2
     assert "熟人夜聊" not in sys_msg2
+
+
+# ---- Stage 4.1 v2 Mechanism Invariant Probes ----
+
+
+def test_v2_coalition_merge_root_freeze_zero_theta_inflation_and_dissolve() -> None:
+    clock = VirtualClock(0)
+    sensory = TextSensorySubsystem()
+    probe = _Probe()
+    container = UnconsciousContainer(clock, [sensory, probe])
+
+    # TRACE_META(dynamics_version=2) emitted first.
+    assert container.trace.records[0].event_type == "TRACE_META"
+    assert container.trace.records[0].data["dynamics_version"] == 2
+
+    root = sensory.ingest("一级根锚点", stimulus_kind="dialog", u0=0.90, p0=0.90, tau_p_ms=5_000)
+    # Two-hop companion chain: comp_a -> root, comp_b -> comp_a.
+    comp_a = probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "一跳伴随A"},
+        p0=0.80,
+        u0=0.0,
+        tau_p_ms=30_000,
+        anchor_id=root.signal_id,
+    )
+    comp_b = probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "二跳伴随B"},
+        p0=0.80,
+        u0=0.0,
+        tau_p_ms=30_000,
+        anchor_id=comp_a.signal_id,
+    )
+    # Both must freeze anchor_id to root and enter stage immediately.
+    assert comp_a.anchor_id == root.signal_id
+    assert comp_b.anchor_id == root.signal_id
+    assert comp_a.stage_onset_ms == 0
+    assert comp_b.stage_onset_ms == 0
+
+    # Add 5 more companions: Theta must NOT increase at all!
+    ver_before, stage_before = container.ctx.sample_stage()
+    assert len(stage_before) == 3
+    for i in range(5):
+        probe.emit(
+            SignalKind.MEMORY_ECHO,
+            {"text": f"额外伴随{i}"},
+            p0=0.90,
+            u0=0.0,
+            tau_p_ms=30_000,
+            anchor_id=root.signal_id,
+        )
+    ver_after, stage_after = container.ctx.sample_stage()
+    assert ver_after > ver_before
+    assert len(stage_after) == 8
+
+    # Intermediate removal of comp_a must NOT break comp_b.
+    probe._store.remove(comp_a.signal_id)
+    container.evaluate()
+    assert comp_b.p0 > 0.0
+
+    # Check Theta equals single-root Theta (zero companion inflation).
+    envs_now = [e for s in container.subsystems for e in s.observe_envelopes(clock.now_ms())]
+    env_map = {e.signal_id: e for e in envs_now}
+    from msub.core.dynamics import theta as _theta
+    th_all, p_sum_all = _theta(envs_now, 0, container.params)
+    th_root, p_sum_root = _theta([root], 0, container.params)
+    assert abs(th_all - th_root) < 1e-12
+    assert abs(p_sum_all - p_sum_root) < 1e-12
+
+    # When root fades past p_min (~19.04s), ALL companions drop to P=0.0 simultaneously!
+    clock.advance_to(25_000)
+    assert presence(root, 25_000) <= P_MIN
+    assert presence(comp_b, 25_000, env_map={root.signal_id: root, comp_b.signal_id: comp_b}) == 0.0
+    container.evaluate()
+    assert any(r.event_type == "COALITION_DISSOLVED" for r in container.trace.records)
+
+
+def test_v2_coalition_dissolution_irreversible_on_root_refire() -> None:
+    clock = VirtualClock(0)
+    probe = _Probe()
+    container = UnconsciousContainer(clock, [probe])
+
+    # Root with kappa > 0 fires at t=0, fades past p_min (~5.7s for tau_p=1500),
+    # then re-ignites (~18.6s for tau_r=60000, kappa=0.45).
+    root = probe.emit(
+        SignalKind.EPISODIC_INTENTION,
+        {"text": "可重燃根"},
+        p0=0.90,
+        u0=0.85,
+        tau_p_ms=1_500,
+        tau_r_ms=60_000,
+        tau_kappa_ms=300_000,
+        kappa=0.45,
+    )
+    comp = probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "旧伴随"},
+        p0=0.80,
+        u0=0.0,
+        tau_p_ms=60_000,
+        anchor_id=root.signal_id,
+    )
+    assert comp.stage_onset_ms == 0
+
+    # Advance past both root fade-out (~5.7s) and re-ignition (~18.6s).
+    clock.advance_to(30_000)
+    root_igns = _ignitions(container, root.signal_id)
+    assert len(root_igns) >= 2
+    assert any(
+        r.event_type == "COALITION_DISSOLVED" and r.data["signal_id"] == comp.signal_id
+        for r in container.trace.records
+    )
+    # Companion must remain permanently sealed (p0 == 0.0) and never resurrect on root's 2nd ignition!
+    assert comp.p0 == 0.0
+    assert comp.signal_id not in root_igns[-1].data["stage_ids"]
+
+
+def test_v2_companion_promotion_and_expired_root_fallback() -> None:
+    clock = VirtualClock(0)
+    sensory = TextSensorySubsystem()
+    probe = _Probe()
+    container = UnconsciousContainer(clock, [sensory, probe])
+
+    root = sensory.ingest("当前主焦点", stimulus_kind="dialog", u0=0.90, p0=0.90, tau_p_ms=4_000)
+    # Urgent companion wins Focus -> promoted to root (anchor_id becomes None)!
+    deep = probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "深层记忆夺冠晋升"},
+        p0=0.75,
+        u0=0.92,
+        tau_p_ms=20_000,
+        tau_u_ms=1500,
+        anchor_id=root.signal_id,
+    )
+    assert deep.anchor_id is None
+    assert deep.fired_count == 1
+    assert any(
+        r.event_type == "IGNITION_BROADCAST"
+        and r.data["focus_id"] == deep.signal_id
+        and r.data.get("promoted_from_anchor") == root.signal_id
+        for r in container.trace.records
+    )
+
+    # Even after root fades, promoted signal stays alive on stage as its own root!
+    clock.advance_to(20_000)
+    assert presence(root, 20_000) <= P_MIN
+    assert presence(deep, 20_000) > P_MIN
+
+    # Faded root + urgent companion (e.g. long-running action failure) -> stripped to root pulse & fires!
+    fail_sig = probe.emit(
+        SignalKind.EFFERENCE_COPY,
+        {"text": "长时动作受阻", "failed": True},
+        p0=0.85,
+        u0=0.82,
+        tau_p_ms=10_000,
+        tau_u_ms=1500,
+        anchor_id=root.signal_id,
+    )
+    assert fail_sig.anchor_id is None
+    assert len(_ignitions(container, fail_sig.signal_id)) == 1
+
+    # Faded root + zero-U pure companion -> evaporates cleanly.
+    pure_dead = probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "迟到零张力伴随"},
+        p0=0.70,
+        u0=0.0,
+        tau_p_ms=10_000,
+        anchor_id=root.signal_id,
+    )
+    assert pure_dead.p0 == 0.0
+    assert len(_ignitions(container, pure_dead.signal_id)) == 0
+
+
+def test_v2_multiple_intentions_theta_baseline() -> None:
+    clock = VirtualClock(0)
+    intention = IntentionSubsystem()
+    container = UnconsciousContainer(clock, [intention])
+
+    for i in range(3):
+        intention.add(f"未决事项{i}", cue=f"线索{i}")
+    # Dormant off-stage intentions keep Theta at bare U_floor = 0.12.
+    envs = intention.observe_envelopes(clock.now_ms())
+    from msub.core.dynamics import theta as _theta
+    th, p_sum = _theta(envs, clock.now_ms(), container.params)
+    assert p_sum == 0.0
+    assert th == ValveParams().u_floor
+
+
+def test_v2_reasoning_wakeup_gates_and_source_monitoring() -> None:
+    class _CaptureBackend:
+        def __init__(self) -> None:
+            self.requests = []
+
+        async def stream(self, request):
+            self.requests.append(request)
+            yield "<thought>静默观察。</thought>"
+
+    clock = VirtualClock(0)
+    sensory = TextSensorySubsystem()
+    probe = _Probe()
+    backend = _CaptureBackend()
+    reasoning = ReasoningSubsystem(backend, startup_latency_ms=250, wake_urgency_floor=0.60)
+    container = UnconsciousContainer(clock, [sensory, probe, reasoning])
+
+    # Put an old unclosed root item on Stage, then send a weak env pulse (u0=0.52 < 0.60).
+    probe.emit(
+        SignalKind.THOUGHT,
+        {"text": "旧未决念头"},
+        p0=0.70,
+        u0=0.90,
+        tau_p_ms=30_000,
+        tau_r_ms=60_000,
+        kappa=0.35,
+    )
+    clock.run_for(300)
+    req_before = len(backend.requests)
+    # Weak env pulse (< 0.60) must NOT wake sleeping Reasoning even with an unclosed item on stage!
+    sensory.ingest("轻微画面变化", stimulus_kind="env", u0=0.52)
+    clock.run_for(400)
+    assert len(backend.requests) == req_before
+
+    # Weak MEMORY_ECHO (< 0.60) must NOT wake sleeping Reasoning either!
+    probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "微弱旧回声"},
+        p0=0.70,
+        u0=0.45,
+        tau_p_ms=20_000,
+    )
+    clock.run_for(400)
+    assert len(backend.requests) == req_before
+
+    # Strong MEMORY_ECHO (>= 0.60) wakes Reasoning with internal recall framing (NOT imperative 当前焦点).
+    probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "主动回想出的关键线索"},
+        p0=0.70,
+        u0=0.85,
+        tau_p_ms=20_000,
+    )
+    clock.run_for(400)
+    assert len(backend.requests) == req_before + 1
+    user_msg = backend.requests[-1].messages[1]["content"]
+    assert "刚浮现的内部记忆回想" in user_msg
+    assert "当前焦点 [" not in user_msg
+
+    # Consecutive structurally identical env lines fold in WorkingMemoryBuffer.
+    clock.advance_to(10_000)
+    sensory.ingest("监视器屏幕区域(1,2)发生画面变化", stimulus_kind="env", origin="vision_desktop", u0=0.70)
+    clock.advance_to(11_000)
+    sensory.ingest("监视器屏幕区域(3,2)发生画面变化", stimulus_kind="env", origin="vision_desktop", u0=0.70)
+    clock.advance_to(12_000)
+    lines = reasoning.working_memory.render_lines(clock.now_ms())
+    assert any("连续 2 次环境动静" in ln for ln in lines)
+
+    # Companion merged inside 250ms startup window is visible via sample_stage() and logged in DIAG_LLM_CONTEXT.
+    clock.advance_to(30_000)
+    req_idx = len(backend.requests)
+    dlg = sensory.ingest("问个问题", stimulus_kind="dialog", origin="chat_desktop", u0=0.90)
+    clock.advance_to(30_100)
+    probe.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "潜伏窗内并入的伴随记忆"},
+        p0=0.75,
+        u0=0.0,
+        tau_p_ms=20_000,
+        anchor_id=dlg.signal_id,
+    )
+    clock.advance_to(30_350)
+    assert len(backend.requests) == req_idx + 1
+    assert "潜伏窗内并入的伴随记忆" in backend.requests[-1].messages[1]["content"]
+    ctx_recs = [r for r in container.trace.records if r.event_type == "DIAG_LLM_CONTEXT"]
+    assert ctx_recs[-1].data["companion_count"] >= 1
+    assert "stage_version" in ctx_recs[-1].data

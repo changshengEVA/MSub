@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import math
 from typing import Any
 
+from msub.contracts.media import DEFAULT_PERCEPT_REGISTRY, PerceptRegistry
 from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind, StageItemSnapshot
 from msub.core.dynamics import P_MIN
 from msub.subsystems.reasoning.working_memory import WorkingMemoryBuffer
@@ -43,6 +44,8 @@ SYSTEM_PROMPT = (
     "\n- <volition tool=\"weather\">城市名（如 \"成都\"）</volition> 查询实时天气、未来温差与降雨/骤降温预警；"
     "\n- 发出带 tool 属性的 <volition tool=\"...\"> 后请结束本轮输出，等工具返回广播上台后再据实回应；"
     "\n- 只输出 <thought> 而不输出 <volition>（保持沉默）是完全合法的；"
+    "\n- 面对非对话的环境感知（如画面局部变化、背景动静等 env 信号）且无人向你搭话、亦无紧急异常或未完结待办线索时，"
+    "默认保持外显沉默（仅输出简短 <thought> 观察或不发 <volition>），切勿没话找话；"
     "\n- 若提出尚未解决的问题、悬念，或正在努力回想某件过往细节，可加属性 open=\"1\"（如 <thought open=\"1\">具体疑问或回想线索</thought>），"
     "这将保持挂念张力并在需要时自然触发深层记忆回想；"
     "\n- 切勿假装看见未挂载感官（如图片、动画表情、语音）的实际画面或声音内容；"
@@ -96,6 +99,14 @@ def _format_reality_base(
             )
         else:
             lines.append(f"- 感官模态边界：当前已挂载{mounted}感官。")
+        if "vision" in mod_set:
+            lines.append(
+                "- 视觉双分辨率与主动注视：全局视野为低清余光概览（细节或小字可能模糊），"
+                "仅当前视线中心 gaze=(x, y) 处提供 1:1 高清中央凹切片；"
+                "若需看清某处模糊细节，先输出 <thought open=\"1\">待确认的视觉悬念</thought>，"
+                "紧接着输出 <volition tool=\"gaze\">x, y</volition>"
+                "（x, y 为 0.0~1.0 归一化坐标，左上 0,0 右下 1,1）移动视线定睛细看。"
+            )
     elif norm_channels:
         lines.append("- 感官模态边界：仅以各在线外壳实际输入的模态为准，勿假装感知未提供的内容。")
 
@@ -194,6 +205,7 @@ class GenerationRequest:
     recent_texts: tuple[str, ...]
     interrupted_prefix: str | None
     sleep: Callable[[int], Awaitable[None]]
+    images: tuple[dict[str, Any], ...] = ()
 
 
 def _own_trace(env: SignalEnvelope, now_ms: int) -> float:
@@ -216,6 +228,12 @@ def _stage_item_label(item: StageItemSnapshot) -> str:
         modality = str(payload.get("modality") or "").strip().lower()
         if modality == "vision":
             base = "视觉感官"
+            gaze_xy = payload.get("gaze_xy")
+            if isinstance(gaze_xy, (list, tuple)) and len(gaze_xy) == 2:
+                try:
+                    base = f"{base} · 视线({float(gaze_xy[0]):.2f},{float(gaze_xy[1]):.2f})"
+                except (TypeError, ValueError):
+                    pass
         elif modality == "audio":
             base = "听觉感官"
     origin = str(payload.get("origin") or "").strip()
@@ -276,12 +294,16 @@ class ContextPruner:
         persona: str | None = None,
         available_channels: Mapping[str, str] | None = None,
         reality_state: Mapping[str, Any] | None = None,
+        percept_registry: PerceptRegistry = DEFAULT_PERCEPT_REGISTRY,
+        max_companion_items: int = 6,
     ) -> None:
         self._p_min = float(p_min)
         self._own_source = own_source
         self._persona: str = str(persona or "").strip()
         self._available_channels: dict[str, str] = _normalize_channels(available_channels)
         self._reality_state: dict[str, Any] = dict(reality_state) if isinstance(reality_state, Mapping) else {}
+        self._percept_registry = percept_registry
+        self._max_companion_items = max(0, int(max_companion_items))
 
     @property
     def persona(self) -> str:
@@ -360,16 +382,34 @@ class ContextPruner:
         recent_items.sort(key=lambda row: (row[0], row[1]))
         recent_texts = tuple(row[2] for row in recent_items)
 
-        stage_lines = [
-            _format_stage_item(item)
+        other_external = [
+            item
             for item in packet.stage
             if item.source != self._own_source and item.signal_id != packet.focus.signal_id
         ]
-        focus_text = str(packet.focus.payload.get("text", "")).strip()
-        focus_block = (
-            f"当前焦点 [{_stage_item_label(packet.focus)}]"
-            f"（U={packet.focus_urgency_u:.2f}, Θ={packet.threshold_theta:.2f}）：\n{focus_text}"
+        root_items = [item for item in other_external if item.anchor_id is None]
+        companion_items = sorted(
+            (item for item in other_external if item.anchor_id is not None),
+            key=lambda it: (-it.presence_p, -it.onset_ms, it.signal_id),
+        )[: self._max_companion_items]
+        visible_other = sorted(
+            (*root_items, *companion_items),
+            key=lambda it: (-it.presence_p, it.signal_id),
         )
+        stage_lines = [_format_stage_item(item) for item in visible_other]
+        focus_text = str(packet.focus.payload.get("text", "")).strip()
+        if packet.focus.kind == SignalKind.MEMORY_ECHO:
+            focus_block = (
+                f"刚浮现的内部记忆回想 [{_stage_item_label(packet.focus)}]"
+                f"（U={packet.focus_urgency_u:.2f}, Θ={packet.threshold_theta:.2f}，属内部联想回声而非外部新指令）：\n"
+                f"{focus_text}\n"
+                "（提示：请结合在场未决思考判断是否需要采纳；若无待办或无需开口，仅输出 <thought> 保持外显沉默。）"
+            )
+        else:
+            focus_block = (
+                f"当前焦点 [{_stage_item_label(packet.focus)}]"
+                f"（U={packet.focus_urgency_u:.2f}, Θ={packet.threshold_theta:.2f}）：\n{focus_text}"
+            )
 
         exclude_ids: set[str] = {packet.focus.signal_id}
         exclude_ids.update(item.signal_id for item in packet.stage)
@@ -419,6 +459,41 @@ class ContextPruner:
                 }
             )
 
+        images: list[dict[str, Any]] = []
+        seen_media_ids: set[str] = set()
+        seen_overview = False
+        other_stage = sorted(
+            (it for it in packet.stage if it.signal_id != packet.focus.signal_id),
+            key=lambda it: (-it.onset_ms, -it.presence_p, it.signal_id),
+        )
+        ordered_items = [packet.focus, *other_stage]
+        for item in ordered_items:
+            if len(images) >= 4:
+                break
+            p_map = item.payload if isinstance(item.payload, Mapping) else {}
+            for ref_key in ("media_ref", "fovea_ref"):
+                if len(images) >= 4:
+                    break
+                mid = str(p_map.get(ref_key) or "").strip()
+                if not mid or mid in seen_media_ids:
+                    continue
+                art = self._percept_registry.get_media(mid)
+                if art is None:
+                    continue
+                if art.role == "overview":
+                    if seen_overview:
+                        continue
+                    seen_overview = True
+                seen_media_ids.add(mid)
+                images.append(
+                    {
+                        "media_id": art.media_id,
+                        "role": art.role,
+                        "label": art.label,
+                        "data_uri": art.data_uri,
+                    }
+                )
+
         return GenerationRequest(
             messages=messages,
             focus=packet.focus,
@@ -426,4 +501,5 @@ class ContextPruner:
             recent_texts=recent_texts,
             interrupted_prefix=interrupted_prefix,
             sleep=sleep,
+            images=tuple(images),
         )

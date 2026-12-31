@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from msub.contracts.clock import CancelHandle, RuntimeContext
+from msub.contracts.media import DEFAULT_PERCEPT_REGISTRY, PerceptRegistry
 from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind
 from msub.core.dynamics import P_MIN
 from msub.subsystems.base import BaseSubsystem
@@ -32,6 +34,8 @@ class ReasoningSubsystem(BaseSubsystem):
         reality_state: Mapping[str, Any] | None = None,
         volition_gate_tau_r_ms: float = DEFAULT_VOLITION_GATE_TAU_R_MS,
         startup_latency_ms: int = DEFAULT_STARTUP_LATENCY_MS,
+        wake_urgency_floor: float = 0.60,
+        percept_registry: PerceptRegistry = DEFAULT_PERCEPT_REGISTRY,
     ) -> None:
         super().__init__(name, p_min=p_min)
         self._backend = backend
@@ -39,12 +43,14 @@ class ReasoningSubsystem(BaseSubsystem):
         self._max_clauses = max(1, int(max_clauses_per_generation))
         self._volition_gate_tau_r_ms = max(0.0, float(volition_gate_tau_r_ms))
         self._startup_latency_ms = max(0, int(startup_latency_ms))
+        self._wake_urgency_floor = max(0.0, min(1.0, float(wake_urgency_floor)))
         self._pruner = ContextPruner(
             p_min=p_min,
             own_source=name,
             persona=persona,
             available_channels=available_channels,
             reality_state=reality_state,
+            percept_registry=percept_registry,
         )
         self._working_memory = WorkingMemoryBuffer()
         self._pending_volitions: dict[str, SignalEnvelope] = {}
@@ -62,6 +68,8 @@ class ReasoningSubsystem(BaseSubsystem):
         self._gen_seq: int = 0
         self._active_gen_id: int = 0
         self._in_flight_open_env: SignalEnvelope | None = None
+        self._awaiting_sample_open_env: SignalEnvelope | None = None
+        self._awaiting_sample_reply_to: str = ""
         self.trace: Any = None
 
     @property
@@ -99,6 +107,8 @@ class ReasoningSubsystem(BaseSubsystem):
 
     def clear_working_memory(self) -> None:
         self._working_memory.clear()
+        self._awaiting_sample_open_env = None
+        self._awaiting_sample_reply_to = ""
 
     def _withdraw_pending_volitions(
         self,
@@ -146,7 +156,18 @@ class ReasoningSubsystem(BaseSubsystem):
     def _should_respond(self, packet: BroadcastPacket) -> tuple[bool, SignalEnvelope | None]:
         focus = packet.focus
         if focus.source != self._name:
-            return True, None
+            # Stage-vs-Reasoning decoupling (INV-4 / INV-5):
+            # Only urgent focus, policy reminders, unclosed focus, or active generation wake LLM.
+            if (
+                packet.focus_urgency_u >= self._wake_urgency_floor
+                or focus.kind == SignalKind.POLICY_SIGNAL
+                or focus.is_unclosed
+                or self._is_streaming
+                or self._is_pending_start
+                or bool(self._pending_volitions)
+            ):
+                return True, None
+            return False, None
         # Own signal: ignore closed thoughts and all volitions; respond only to open-thought rebound.
         if focus.kind != SignalKind.THOUGHT:
             return False, None
@@ -189,10 +210,17 @@ class ReasoningSubsystem(BaseSubsystem):
                     self._pending_withdrawn.append(env)
                     seen_wd.add(env.signal_id)
 
+        stage_ids = {item.signal_id for item in packet.stage}
         if packet.focus.kind == SignalKind.SENSORY_ONSET:
-            self._pending_reply_to = packet.focus.signal_id
+            stim_kind = str(packet.focus.payload.get("stimulus_kind") or "").strip().lower()
+            keep_existing = (
+                bool(self._pending_reply_to)
+                and self._pending_reply_to in stage_ids
+                and stim_kind != "dialog"
+            )
+            if not keep_existing:
+                self._pending_reply_to = packet.focus.signal_id
         elif packet.focus.kind == SignalKind.MEMORY_ECHO and self._pending_reply_to:
-            stage_ids = {item.signal_id for item in packet.stage}
             if self._pending_reply_to not in stage_ids:
                 self._pending_reply_to = ""
         else:
@@ -340,24 +368,36 @@ class ReasoningSubsystem(BaseSubsystem):
                 payload["emotion"] = clause.emotion
             use_gate = (not clause.tool) and self._volition_gate_tau_r_ms > 0.0
             if use_gate:
-                # Peak of kappa * exp(-dt / tau_kappa) * (1 - exp(-dt / tau_r)) reaches ~0.795 > theta_max (0.78)
-                # when tau_kappa >= 22 * tau_r, ensuring gated volitions never deadlock on a saturated stage
-                # while yielding a ~1.0s cooling-off window (+500ms over 550ms) on a typical conversation stage.
-                gate_tau_kappa = max(20_000.0, self._volition_gate_tau_r_ms * 22.0)
+                # Continuous absolute refractory + relative recovery keeps brake window tight
+                # (~0.89s empty to ~1.47s saturated at default 1150ms) and deadlock-free.
+                abs_refractory_ms = max(1, int(round(self._volition_gate_tau_r_ms * (750.0 / 1150.0))))
+                rel_tau_r_ms = max(50.0, self._volition_gate_tau_r_ms * (402.5 / 1150.0))
+                gate_tau_kappa = max(30_000.0, self._volition_gate_tau_r_ms * 26.0)
                 env = self.emit(
                     SignalKind.VOLITION,
                     payload,
                     p0=0.80,
                     u0=0.82,
                     tau_p_ms=20_000.0,
-                    tau_r_ms=self._volition_gate_tau_r_ms,
-                    kappa=0.96,
+                    tau_r_ms=rel_tau_r_ms,
+                    kappa=0.98,
                     tau_kappa_ms=gate_tau_kappa,
+                    min_refire_interval_ms=abs_refractory_ms,
                     notify=False,
                 )
                 self._pending_volitions[env.signal_id] = env
                 ctx.notify_signal_changed()
                 return env
+            if clause.tool:
+                return self.emit(
+                    SignalKind.VOLITION,
+                    payload,
+                    p0=0.35,
+                    u0=0.82,
+                    tau_p_ms=2_500.0,
+                    tau_r_ms=3_000.0,
+                    kappa=0.0,
+                )
             return self.emit(
                 SignalKind.VOLITION,
                 payload,
@@ -375,6 +415,7 @@ class ReasoningSubsystem(BaseSubsystem):
             tau_p_ms=30_000.0,
             tau_r_ms=3_000.0,
             kappa=0.50 if clause.is_open else 0.0,
+            tau_kappa_ms=None if clause.is_open else 3_500.0,
         )
 
     def _start_generation(
@@ -396,9 +437,31 @@ class ReasoningSubsystem(BaseSubsystem):
 
         own_live = self._store.list_live(ctx.now_ms())
         started_ms = ctx.now_ms()
+        stage_version, sampled_stage = ctx.sample_stage()
+        if sampled_stage:
+            eff_focus = next(
+                (item for item in sampled_stage if item.signal_id == packet.focus.signal_id),
+                packet.focus,
+            )
+            eff_packet = replace(packet, focus=eff_focus, stage=sampled_stage)
+        else:
+            eff_packet = packet
+
+        external_items = [
+            item for item in eff_packet.stage
+            if item.source != self._name and item.signal_id != eff_packet.focus.signal_id
+        ]
+        external_stage_count = len(external_items)
+        companion_count = sum(1 for item in external_items if item.anchor_id is not None)
+        companion_ratio = (
+            round(companion_count / external_stage_count, 4)
+            if external_stage_count > 0
+            else 0.0
+        )
+
         request = self._pruner.build(
             own_live,
-            packet,
+            eff_packet,
             started_ms,
             sleep=ctx.sleep,
             interrupted_prefix=interrupted_prefix,
@@ -406,18 +469,29 @@ class ReasoningSubsystem(BaseSubsystem):
             just_withdrawn=just_withdrawn,
         )
         parser = ClauseParser()
-        reply_to = reply_to_override or packet.focus.signal_id
+        reply_to = reply_to_override or eff_packet.focus.signal_id
+        if (
+            not reply_to_override
+            and self._awaiting_sample_reply_to
+            and eff_packet.focus.kind == SignalKind.SENSORY_ONSET
+            and str(eff_packet.focus.payload.get("stimulus_kind") or "").strip().lower() != "dialog"
+        ):
+            reply_to = self._awaiting_sample_reply_to
 
         self._record_trace(
             "DIAG_LLM_CONTEXT",
             started_ms,
             {
                 "gen_id": gen_id,
-                "trigger_broadcast_id": int(packet.broadcast_id),
-                "focus_id": packet.focus.signal_id,
-                "focus_kind": packet.focus.kind.value,
+                "trigger_broadcast_id": int(eff_packet.broadcast_id),
+                "stage_version": int(stage_version),
+                "companion_count": companion_count,
+                "external_stage_count": external_stage_count,
+                "companion_ratio": companion_ratio,
+                "focus_id": eff_packet.focus.signal_id,
+                "focus_kind": eff_packet.focus.kind.value,
                 "reply_to": reply_to,
-                "stage_ids": [item.signal_id for item in packet.stage],
+                "stage_ids": [item.signal_id for item in eff_packet.stage],
                 "interrupted_prefix": interrupted_prefix,
                 "withdrawn_ids": [e.signal_id for e in (just_withdrawn or ())],
                 "messages": [
@@ -434,20 +508,55 @@ class ReasoningSubsystem(BaseSubsystem):
             local_raw: list[str] = []
             stream_error: str | None = None
             baton_env: SignalEnvelope | None = rebound_env
+            last_thought_env: SignalEnvelope | None = None
+            if baton_env is None and self._awaiting_sample_open_env is not None:
+                live_wait = self._store.get(self._awaiting_sample_open_env.signal_id)
+                if live_wait is not None and live_wait.kappa > 0.0:
+                    baton_env = live_wait
             agen = self._backend.stream(request)
             self._active_agen = agen
 
             def _handle_clause(clause: Clause) -> None:
-                nonlocal baton_env, emitted
-                # Deferred baton-pass: close previous open env only when the next clause arrives.
-                if baton_env is not None and baton_env.kappa > 0.0:
+                nonlocal baton_env, last_thought_env, emitted
+                is_sampling_tool = clause.kind == "volition" and bool(clause.tool)
+                # Deferred baton-pass: keep open thought alive across active-sensing tool calls;
+                # close it only when a non-tool conclusion/followup clause arrives.
+                if not is_sampling_tool and baton_env is not None and baton_env.kappa > 0.0:
                     baton_env.kappa = 0.0
+                    if baton_env.last_fired_ms is None:
+                        baton_env.u0 = 0.0
+                    if (
+                        self._awaiting_sample_open_env is not None
+                        and self._awaiting_sample_open_env.signal_id == baton_env.signal_id
+                    ):
+                        self._awaiting_sample_open_env = None
+                        self._awaiting_sample_reply_to = ""
                     ctx.notify_signal_changed()
                 new_env = self._emit_clause(clause, reply_to=reply_to, gen_id=gen_id, ctx=ctx)
+                if clause.kind != "volition":
+                    last_thought_env = new_env
                 if clause.kind != "volition" and clause.is_open:
                     baton_env = new_env
                     if self._active_gen_id == gen_id:
                         self._in_flight_open_env = new_env
+                elif is_sampling_tool:
+                    target_open = (
+                        baton_env
+                        if (baton_env is not None and baton_env.kappa > 0.0)
+                        else last_thought_env
+                    )
+                    if target_open is not None:
+                        if target_open.kappa <= 0.0:
+                            target_open.kappa = 0.50
+                            target_open.tau_kappa_ms = None
+                            new_p = dict(target_open.payload) if isinstance(target_open.payload, dict) else {}
+                            new_p["open"] = True
+                            target_open.payload = new_p
+                            ctx.notify_signal_changed()
+                        baton_env = target_open
+                        self._awaiting_sample_open_env = target_open
+                        if reply_to:
+                            self._awaiting_sample_reply_to = reply_to
                 else:
                     baton_env = None
                     if self._active_gen_id == gen_id:

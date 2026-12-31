@@ -14,15 +14,18 @@ from msub.contracts.signals import SignalKind
 from msub.subsystems.memory_graph import VALID_ENTITY_TYPES
 
 _LEADING_WRAP_RE = re.compile(r"^[（(][^）)]{1,28}[）)]\s*")
+_QUOTE_PREFIX_RE = re.compile(r"^(?:\[引用「.*?」\]\s*)+")
 _BRACKET_TOKEN_RE = re.compile(r"\[[^\]]{1,16}\]")
 _NON_CONTENT_RE = re.compile(r"[\s，。！？、；：:\"'“”‘’（）()\[\]{}<>『』,.!?;\\/\-—…·~～]+")
 _TOOL_WRAP_RE = re.compile(r"^（工具返回\s*·\s*[^）]+）\s*")
 _GROUP_ORIGIN_RE = re.compile(r"_g\d+", re.IGNORECASE)
+_PERCEPTUAL_SAMPLING_TOOLS = frozenset({"gaze"})
 
 
 def _residual_content(text: str) -> str:
     """Generic structural residual after stripping wrapper tags, bracket placeholders, and punctuation."""
     s = _LEADING_WRAP_RE.sub("", str(text or "").strip())
+    s = _QUOTE_PREFIX_RE.sub("", s)
     s = _BRACKET_TOKEN_RE.sub("", s)
     s = _NON_CONTENT_RE.sub("", s)
     return s
@@ -212,9 +215,18 @@ class RuleConsolidator:
         end_ms = items[-1].timestamp_ms
         all_sids = tuple(dict.fromkeys(it.signal_id for it in items if it.signal_id))
 
-        tool_calls = [it for it in items if it.kind == SignalKind.VOLITION and it.tool]
+        tool_calls = [
+            it for it in items
+            if it.kind == SignalKind.VOLITION and it.tool and it.tool not in _PERCEPTUAL_SAMPLING_TOOLS
+        ]
         tool_returns = [
-            it for it in items if it.kind == SignalKind.SENSORY_ONSET and it.stimulus_kind == "tool"
+            it for it in items
+            if it.kind == SignalKind.SENSORY_ONSET
+            and it.stimulus_kind == "tool"
+            and not any(
+                it.text.startswith(f"（工具返回 · {t}）") or it.text.startswith(f"(工具返回 · {t})")
+                for t in _PERCEPTUAL_SAMPLING_TOOLS
+            )
         ]
         speech_volitions = [
             it for it in items if it.kind == SignalKind.VOLITION and not it.tool
@@ -285,7 +297,7 @@ class RuleConsolidator:
                 )
             )
 
-        # 1. Combine tool calls with their corresponding tool returns into clean objective facts.
+        # 1. Combine tool calls with their corresponding tool returns into single compact objective facts.
         if tool_returns:
             call_desc = ""
             if tool_calls:
@@ -298,16 +310,21 @@ class RuleConsolidator:
                 )
             for tr in tool_returns:
                 raw_ret = _TOOL_WRAP_RE.sub("", tr.text).strip()
+                meaningful_lines = [
+                    re.sub(r"\s+", " ", ln).strip()
+                    for ln in raw_ret.splitlines()
+                    if len(_residual_content(ln)) >= 4
+                ]
+                compact_ret = " | ".join(meaningful_lines) if meaningful_lines else re.sub(r"\s+", " ", raw_ret).strip()
+                if not _has_information_gain(compact_ret, min_len=2, min_unique=2):
+                    continue
+                if len(compact_ret) > 200:
+                    compact_ret = compact_ret[:199] + "…"
                 if "\n" in raw_ret:
-                    for raw_line in raw_ret.splitlines():
-                        line = raw_line.strip()
-                        if len(_residual_content(line)) < 4:
-                            continue
-                        fact_line = f"{call_desc}，返回：{line}" if call_desc else f"收到工具返回：{line}"
-                        _push_event(fact_line, sids=(*[tc.signal_id for tc in tool_calls], tr.signal_id))
-                elif _has_information_gain(raw_ret, min_len=2, min_unique=2):
-                    fact_ret = f"{call_desc}，返回：{raw_ret}" if call_desc else f"收到工具返回：{raw_ret}"
-                    _push_event(fact_ret, sids=(*[tc.signal_id for tc in tool_calls], tr.signal_id))
+                    fact_ret = f"{call_desc}，返回摘要：{compact_ret}" if call_desc else f"收到工具返回摘要：{compact_ret}"
+                else:
+                    fact_ret = f"{call_desc}，返回：{compact_ret}" if call_desc else f"收到工具返回：{compact_ret}"
+                _push_event(fact_ret, sids=(*[tc.signal_id for tc in tool_calls], tr.signal_id))
         elif tool_calls:
             for tc in tool_calls:
                 arg = tc.text.strip()
@@ -394,7 +411,11 @@ class LLMConsolidator:
         system_msg = (
             "你是长期记忆巩固器。把本段交互原料提炼为纯净的【客观第三人称情景事件】和【稳定实体图谱增量】。\n"
             "严格规则：\n"
-            "1. 信息增益门控：若仅为无意义表情/占位符、重复决定沉默、常规客套寒暄、无新事实的重试报错，必须输出空数组 {\"events\":[],\"entity_updates\":[]}。\n"
+            "1. 信息增益门控：若仅为无意义表情/占位符、引用表情/图片占位符、重复决定沉默、常规客套寒暄、无新事实的重试报错、"
+            "单纯报道未挂载视觉无法看图/表情而保持沉默、外显发送失败的传输错误码反馈（如 result/错误码 120）、"
+            "群聊中未对主体说且主体未成功参与发言的日常复读玩梗、"
+            "纯屏幕区域画面变化/像素帧差、输入法候选框闪烁、gaze 视线移动采样动作、邮件页脚免责声明/退订套话，"
+            "均属无长期记忆价值的过程噪音，必须输出空数组 {\"events\":[],\"entity_updates\":[]}。\n"
             "2. 即使主体全程沉默，只要外界出现了新事实、约定或重要关系变化，也必须提炼为客观事件。\n"
             "3. 若出现 tool 调用指令与工具返回，必须合并转述为一条客观事实（例如“你调用 gmail_search 查询 Offer，返回未找到新邮件”）。\n"
             "4. events.fact 必须使用第三人称客观过去时陈述，情绪/语气分离到 tone 字段。\n"

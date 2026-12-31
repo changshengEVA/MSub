@@ -1,7 +1,7 @@
 """Two-stage local autonomous relevance scoring and closure judgment for subsystems."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import re
@@ -142,6 +142,35 @@ class EmbeddingRelevanceScorer:
             return max(lex, cos)
         except Exception:
             return lex
+
+    async def score_vector(
+        self,
+        concern_text: str,
+        candidate_text: str,
+        candidate_vec: Sequence[float],
+    ) -> float:
+        lex = keyword_relevance(concern_text, candidate_text) if candidate_text else 0.0
+        try:
+            v_concern = await self._embed(concern_text)
+            v_cand = [float(v) for v in candidate_vec]
+            if len(v_concern) != len(v_cand) or not v_cand:
+                return lex
+            cos = _cosine(v_concern, v_cand)
+            return max(lex, cos)
+        except Exception:
+            return lex
+
+
+async def score_with_optional_vector(
+    scorer: RelevanceScorer,
+    concern_text: str,
+    candidate_text: str,
+    candidate_vec: Sequence[float] | None = None,
+) -> float:
+    """Score relevance using a precomputed shared-space vector when supported."""
+    if candidate_vec is not None and hasattr(scorer, "score_vector"):
+        return await scorer.score_vector(concern_text, candidate_text, candidate_vec)  # type: ignore[attr-defined]
+    return await scorer.score(concern_text, candidate_text)
 
 
 class ClosureJudge(Protocol):

@@ -7,12 +7,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import uuid
 
 from msub.core.trace import TraceRecord
 from msub.gateway.websocket import WebSocketConnection, WebSocketError
-from msub.lab.session import LabSession
+
+if TYPE_CHECKING:
+    from msub.lab.session import LabSession
 
 _CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
 _VALID_STIMULUS_KINDS = frozenset({"dialog", "env", "work", "tool", "system", "other"})
@@ -103,6 +105,10 @@ class ShellGateway:
     @property
     def online_sensors(self) -> dict[str, str]:
         out: dict[str, str] = {}
+        local_s = getattr(self.session, "local_sensors", None)
+        if isinstance(local_s, Mapping):
+            for sid, desc in local_s.items():
+                out[str(sid)] = str(desc)
         for cli in self._clients.values():
             if not cli.registered or not cli.sensors:
                 continue
@@ -118,7 +124,9 @@ class ShellGateway:
             cli for cli in self._clients.values()
             if cli.registered and (cli.channels or cli.sensors)
         ]
-        if not registered:
+        local_mods = tuple(getattr(self.session, "local_modalities", ()) or ())
+        sensors = self.online_sensors
+        if not registered and not sensors and not local_mods:
             return {}
         modalities: list[str] = []
         seen_mod: set[str] = set()
@@ -135,13 +143,17 @@ class ShellGateway:
                     channel_meta[ch] = dict(meta)
             if cli.self_identity:
                 identities.append(dict(cli.self_identity))
+        for mod in local_mods:
+            clean_mod = str(mod or "").strip().lower()
+            if clean_mod and clean_mod not in seen_mod:
+                seen_mod.add(clean_mod)
+                modalities.append(clean_mod)
         state: dict[str, Any] = {
             "modalities": modalities,
             "channels": self.online_channels,
             "channel_meta": channel_meta,
             "identities": identities,
         }
-        sensors = self.online_sensors
         if sensors:
             state["sensors"] = sensors
         return state
@@ -619,6 +631,7 @@ class ShellGateway:
                         extra_payload={
                             "delivery_error": True,
                             "failed_output_id": output_id,
+                            "failed_focus_id": recorded_focus or None,
                             "failed_channel": failed_ch or None,
                             "failure_reason": reason,
                         },

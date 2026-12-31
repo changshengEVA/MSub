@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from msub.contracts.clock import CancelHandle, RuntimeContext
+from msub.contracts.media import DEFAULT_PERCEPT_REGISTRY, PerceptRegistry
 from msub.contracts.signals import BroadcastPacket, SignalKind
 from msub.subsystems.archive import ArchiveStore
 from msub.subsystems.base import BaseSubsystem
@@ -38,6 +39,7 @@ from msub.subsystems.memory_episodic import (
     _normalize_text,
 )
 from msub.subsystems.memory_graph import EntityKnowledgeGraph
+from msub.subsystems.reasoning.working_memory import is_low_info_placeholder
 from msub.subsystems.resolution import keyword_relevance
 
 _LEADING_TAG_RE = re.compile(r"^[（(][^）)]{1,28}[）)]\s*")
@@ -52,11 +54,10 @@ _RAW_BUFFER_KINDS = frozenset({
 _RETRIEVE_KINDS = frozenset({
     SignalKind.SENSORY_ONSET,
     SignalKind.THOUGHT,
-    SignalKind.VOLITION,
-    SignalKind.MEMORY_ECHO,
     SignalKind.EPISODIC_INTENTION,
     SignalKind.LONG_TERM_DRIVE,
 })
+_PERCEPTUAL_SAMPLING_TOOLS = frozenset({"gaze"})
 
 _COMPLEMENT_OVERLAP_THRESHOLD = 0.72
 _REINFORCE_RELEVANCE_THRESHOLD = 0.22
@@ -134,7 +135,7 @@ class MemorySubsystem(BaseSubsystem):
         consolidator: EpisodeConsolidator | None = None,
         archive: ArchiveStore | None = None,
         refractory_ms: int = 30 * 60_000,
-        recent_exclusion_ms: int = 60_000,
+        recent_exclusion_ms: int = 10 * 60_000,
         min_latency_ms: int = 800,
         episode_gap_ms: int | None = None,
         episode_settle_ms: int = _DEFAULT_SETTLE_MS,
@@ -145,10 +146,12 @@ class MemorySubsystem(BaseSubsystem):
         min_margin: float | None = None,
         entity_mention_cooldown_ms: int = _DEFAULT_ENTITY_COOLDOWN_MS,
         reinforcement_window_ms: int = _DEFAULT_REINFORCE_WINDOW_MS,
+        percept_registry: PerceptRegistry = DEFAULT_PERCEPT_REGISTRY,
         name: str = "memory",
     ) -> None:
         super().__init__(name)
         self.store = store
+        self._percept_registry = percept_registry
         self.graph: EntityKnowledgeGraph = graph if graph is not None else EntityKnowledgeGraph()
         self.consolidator: EpisodeConsolidator = (
             consolidator if consolidator is not None else RuleConsolidator()
@@ -388,6 +391,16 @@ class MemorySubsystem(BaseSubsystem):
 
         self.ctx.spawn(_consolidate())
 
+    def _drop_episode_signal(self, signal_id: str) -> None:
+        if not signal_id or not self._episode_items:
+            return
+        before = len(self._episode_items)
+        self._episode_items = [it for it in self._episode_items if it.signal_id != signal_id]
+        if len(self._episode_items) < before and not self._episode_items:
+            self._cancel_flush_timer()
+            self._episode_start_ms = None
+            self._episode_active_origin = ""
+
     def _record_raw_item(self, packet: BroadcastPacket, ctx: RuntimeContext) -> None:
         focus = packet.focus
         payload = focus.payload if isinstance(focus.payload, Mapping) else {}
@@ -402,6 +415,53 @@ class MemorySubsystem(BaseSubsystem):
             return
         if not text and not tool_name:
             return
+        # Skip perceptual sampling tools (e.g. gaze) and their returns from episodic memory.
+        if tool_name in _PERCEPTUAL_SAMPLING_TOOLS:
+            return
+        if focus.kind == SignalKind.SENSORY_ONSET and stim_kind == "tool":
+            ret_tool = str(payload.get("tool") or "").strip().lower()
+            if (
+                ret_tool in _PERCEPTUAL_SAMPLING_TOOLS
+                or any(
+                    text.startswith(f"（工具返回 · {t}）") or text.startswith(f"(工具返回 · {t})")
+                    for t in _PERCEPTUAL_SAMPLING_TOOLS
+                )
+            ):
+                return
+        # Transport/delivery error rollback: never etch transient send errors or failed speech into long-term memory.
+        if focus.kind == SignalKind.EFFERENCE_COPY and bool(payload.get("failed")):
+            self._drop_episode_signal(str(payload.get("focus_id") or "").strip())
+            return
+        if (
+            focus.kind == SignalKind.SENSORY_ONSET
+            and stim_kind == "system"
+            and bool(payload.get("delivery_error"))
+        ):
+            self._drop_episode_signal(
+                str(payload.get("failed_focus_id") or payload.get("focus_id") or "").strip()
+            )
+            return
+        # Skip pure sticker/media placeholders (including quoted replies like [引用「...」] [动画表情]).
+        if focus.kind == SignalKind.SENSORY_ONSET and stim_kind not in ("tool", "system", "work"):
+            has_media = bool(payload.get("has_media"))
+            raw_body = str(payload.get("raw_text") or "").strip()
+            if (
+                (raw_body and is_low_info_placeholder(raw_body, has_media=has_media))
+                or is_low_info_placeholder(text, has_media=has_media)
+            ):
+                return
+        # Skip low-urgency subsymbolic env / vision / audio fluctuations and un-mentioned public group chatter.
+        modality = str(payload.get("modality") or "").strip().lower()
+        sender_role = str(payload.get("sender_role") or "").strip().lower()
+        channel_scope = str(payload.get("channel_scope") or "").strip().lower()
+        is_group_env = stim_kind == "env" and (channel_scope == "group" or "_g" in origin)
+        if (
+            focus.kind == SignalKind.SENSORY_ONSET
+            and (stim_kind == "env" or (modality in ("vision", "audio") and stim_kind != "dialog"))
+            and float(packet.focus_urgency_u) < self.min_encode_urgency
+            and (is_group_env or sender_role != "owner")
+        ):
+            return
         # Skip preliminary unclosed speech volitions in the readiness brake window.
         if (
             focus.kind == SignalKind.VOLITION
@@ -410,18 +470,19 @@ class MemorySubsystem(BaseSubsystem):
             and focus.fired_count < 2
         ):
             return
-        # Only capture failed/interrupted efference copies or closed intentions.
-        if focus.kind == SignalKind.EFFERENCE_COPY and not (
-            bool(payload.get("failed")) or bool(payload.get("interrupted"))
+        # Only capture interrupted efference copies or closed intentions (failed copies handled above).
+        if focus.kind == SignalKind.EFFERENCE_COPY and not bool(payload.get("interrupted")):
+            return
+        if focus.kind == SignalKind.EPISODIC_INTENTION and (
+            focus.is_unclosed or bool(payload.get("is_progress_echo"))
         ):
             return
-        if focus.kind == SignalKind.EPISODIC_INTENTION and focus.is_unclosed:
-            return
 
-        # Natural boundary: external origin channel switch (tool/system/work stay inside current episode).
+        # Natural boundary: only substantive DIALOG origin channel switches split an ongoing episode.
+        # Non-dialog env / vision / audio / tool / system / work events NEVER truncate active dialogs.
         is_external_switch = (
             focus.kind == SignalKind.SENSORY_ONSET
-            and stim_kind not in ("tool", "system", "work")
+            and stim_kind == "dialog"
             and bool(origin)
         )
         if (
@@ -579,10 +640,11 @@ class MemorySubsystem(BaseSubsystem):
                     "reply_to": focus.signal_id,
                 },
                 p0=0.70,
-                u0=0.78,
+                u0=0.0,
                 tau_p_ms=20_000.0,
                 tau_r_ms=1_000.0,
                 kappa=0.0,
+                anchor_id=focus.signal_id,
             )
             break
 
@@ -601,7 +663,9 @@ class MemorySubsystem(BaseSubsystem):
         # 1. Feed raw episode buffer (MEMORY_ECHO & POLICY_SIGNAL are excluded; tool commands ARE included).
         self._record_raw_item(packet, ctx)
 
-        if not text:
+        emb_ref = str(payload.get("embedding_ref") or "").strip()
+        focus_vec = self._percept_registry.get_vector(emb_ref) if emb_ref else None
+        if not text and focus_vec is None:
             return
 
         # Engineering compromise for Phase 3: outbound <volition tool="..."> instructions enter the
@@ -626,11 +690,43 @@ class MemorySubsystem(BaseSubsystem):
             platform=str(payload.get("platform") or ""),
             min_alias_confidence=0.60,
             now_ms=now,
-        )
+        ) if text else []
         seed_entity_ids = [node.entity_id for node, _ in matched_entities]
         self._maybe_emit_entity_cognition(packet, now, matches=matched_entities)
 
         if focus.kind not in _RETRIEVE_KINDS:
+            return
+        # Skip costly retrieval for perceptual sampling tool returns (e.g. gaze)
+        # and weak un-attributed ambient env fluctuations.
+        stim_kind_ret = str(payload.get("stimulus_kind") or "").strip().lower()
+        if focus.kind == SignalKind.SENSORY_ONSET:
+            if stim_kind_ret == "system" and bool(payload.get("delivery_error")):
+                return
+            if (
+                focus_vec is None
+                and stim_kind_ret not in ("tool", "system", "work")
+                and is_low_info_placeholder(
+                    str(payload.get("raw_text") or text),
+                    has_media=bool(payload.get("has_media")),
+                )
+            ):
+                return
+        if focus.kind == SignalKind.SENSORY_ONSET and stim_kind_ret == "tool":
+            ret_tool_name = str(payload.get("tool") or "").strip().lower()
+            if (
+                ret_tool_name in _PERCEPTUAL_SAMPLING_TOOLS
+                or any(
+                    text.startswith(f"（工具返回 · {t}）") or text.startswith(f"(工具返回 · {t})")
+                    for t in _PERCEPTUAL_SAMPLING_TOOLS
+                )
+            ):
+                return
+        if (
+            focus.kind == SignalKind.SENSORY_ONSET
+            and stim_kind_ret == "env"
+            and not str(payload.get("sender_role") or "").strip()
+            and float(packet.focus_urgency_u) < 0.60
+        ):
             return
 
         # 3. Mode 2 (pattern completion with Margin gate) & Mode 3 (open thought / nocturnal Drive 2-hop deep recall).
@@ -668,9 +764,14 @@ class MemorySubsystem(BaseSubsystem):
                 spread_edge_note = "；".join(spread.edge_summaries[:2])
 
         async def _retrieve() -> None:
-            primary_out = await self._search_with_stats(
-                focus_query, k=5, now_ms=start_ms, entity_ids=guide_entity_ids
-            )
+            if focus_vec is not None and hasattr(self.store, "search_by_vector_with_stats"):
+                primary_out = await self.store.search_by_vector_with_stats(  # type: ignore[attr-defined]
+                    focus_vec, k=5, now_ms=start_ms, entity_ids=guide_entity_ids
+                )
+            else:
+                primary_out = await self._search_with_stats(
+                    focus_query, k=5, now_ms=start_ms, entity_ids=guide_entity_ids
+                )
             merged: dict[str, MemoryHit] = {h.entry_id: h for h in primary_out.hits}
             eff_pool = primary_out.pool_size
             eff_margin = primary_out.margin
@@ -785,14 +886,17 @@ class MemorySubsystem(BaseSubsystem):
                 if norm_chosen:
                     self._last_recalled_ms[f"text:{norm_chosen}"] = emit_now
 
-                denom = max(1e-6, 1.0 - self.threshold)
-                norm = max(0.0, min(1.0, (chosen.score - self.threshold) / denom))
-                u0 = 0.30 + 0.55 * norm
+                # Mode 2: drop pattern-completion echoes already fresh on Stage; else attach as zero-U companion.
+                if (
+                    not is_deep_recall
+                    and stage_union_str.strip()
+                    and not (focus_vec is not None and not focus_query)
+                    and keyword_relevance(chosen.text, stage_union_str) >= _COMPLEMENT_OVERLAP_THRESHOLD
+                ):
+                    _emit_mem_diag(emit_now, "suppressed_stage_overlap", chosen_id=chosen.entry_id)
+                    return
 
-                # Complementarity suppression: heavily attenuate facts already fresh on Stage.
-                if keyword_relevance(chosen.text, stage_union_str) >= _COMPLEMENT_OVERLAP_THRESHOLD:
-                    u0 *= 0.22
-
+                emit_u0 = 0.68 if is_deep_recall else 0.0
                 formatted = _format_memory_echo(chosen.text, chosen.event, emit_now)
                 echo_payload: dict[str, Any] = {
                     "text": formatted,
@@ -809,17 +913,19 @@ class MemorySubsystem(BaseSubsystem):
                     SignalKind.MEMORY_ECHO,
                     echo_payload,
                     p0=0.70,
-                    u0=u0,
+                    u0=emit_u0,
                     tau_p_ms=20_000.0,
                     tau_r_ms=1000.0,
                     kappa=0.0,
+                    tau_u_ms=1500.0,
+                    anchor_id=focus_id,
                 )
                 _emit_mem_diag(
                     emit_now,
                     "emitted_episodic",
                     chosen_id=chosen.entry_id,
                     emitted_signal_id=env.signal_id,
-                    u0_val=u0,
+                    u0_val=emit_u0,
                 )
                 # Queue for prudent retrieval reinforcement (NO unconditional touch() here).
                 ent_ids = tuple(chosen.event.entities) if chosen.event is not None else ()
@@ -881,6 +987,8 @@ class MemorySubsystem(BaseSubsystem):
                 tau_p_ms=20_000.0,
                 tau_r_ms=1000.0,
                 kappa=0.0,
+                tau_u_ms=1500.0,
+                anchor_id=focus_id,
             )
             _emit_mem_diag(
                 emit_now,

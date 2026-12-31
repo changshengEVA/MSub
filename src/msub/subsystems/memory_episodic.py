@@ -627,9 +627,9 @@ class EmbeddingMemoryStore:
         self._append_disk(cand)
         return eid
 
-    async def search_with_stats(
+    async def search_by_vector_with_stats(
         self,
-        query: str,
+        q_vec: Sequence[float],
         *,
         k: int = 5,
         now_ms: int | None = None,
@@ -639,18 +639,17 @@ class EmbeddingMemoryStore:
         if self._evict_expired(now_ms):
             self._rewrite_disk()
         pool_size = len(self._events)
-        clean = str(query or "").strip()
-        if not clean or pool_size == 0:
+        vec_list = [float(v) for v in q_vec]
+        if not vec_list or pool_size == 0:
             return EpisodicSearchOutcome([], pool_size, 0.0, 0.0, 0.0)
 
-        q_vec = await self._embed_one(clean)
         ent_set = {str(e).strip().lower() for e in entity_ids if str(e).strip()}
         all_scores: list[float] = []
         hits: list[MemoryHit] = []
         for ev in self._events:
-            if len(ev.embedding) != len(q_vec):
+            if len(ev.embedding) != len(vec_list):
                 continue
-            base = _cosine(q_vec, ev.embedding)
+            base = _cosine(vec_list, ev.embedding)
             boost = 0.0
             if ent_set and ev.entities:
                 ev_ents = {str(e).strip().lower() for e in ev.entities}
@@ -668,6 +667,31 @@ class EmbeddingMemoryStore:
             top1_score=top1,
             background_median=median,
             margin=margin,
+        )
+
+    async def search_with_stats(
+        self,
+        query: str,
+        *,
+        k: int = 5,
+        now_ms: int | None = None,
+        entity_ids: Sequence[str] = (),
+        entity_boost: float = 0.08,
+    ) -> EpisodicSearchOutcome:
+        if self._evict_expired(now_ms):
+            self._rewrite_disk()
+        pool_size = len(self._events)
+        clean = str(query or "").strip()
+        if not clean or pool_size == 0:
+            return EpisodicSearchOutcome([], pool_size, 0.0, 0.0, 0.0)
+
+        q_vec = await self._embed_one(clean)
+        return await self.search_by_vector_with_stats(
+            q_vec,
+            k=k,
+            now_ms=now_ms,
+            entity_ids=entity_ids,
+            entity_boost=entity_boost,
         )
 
     async def search(self, text: str, k: int = 5, *, now_ms: int | None = None) -> list[MemoryHit]:

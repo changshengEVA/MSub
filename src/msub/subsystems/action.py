@@ -76,9 +76,9 @@ class ActionSubsystem(BaseSubsystem):
         if env is None:
             return False
         now = self.ctx.now_ms()
+        elapsed = max(0, now - env.stage_onset_ms) if env.stage_onset_ms is not None else 0
         env.onset_ms = now
-        env.stage_onset_ms = now
-        env.tau_p_ms = float(in_flight_tau_p_ms)
+        env.tau_p_ms = max(float(in_flight_tau_p_ms), float(elapsed) + float(in_flight_tau_p_ms))
         new_payload = dict(env.payload) if isinstance(env.payload, Mapping) else {}
         new_payload["in_flight"] = True
         env.payload = new_payload
@@ -93,17 +93,15 @@ class ActionSubsystem(BaseSubsystem):
         spoken_text: str | None = None,
         post_tau_p_ms: float = 6000.0,
     ) -> bool:
-        """Finalize (or truncate on barge-in) a speech EFFERENCE_COPY when playback ends."""
+        """Finalize (or escalate on barge-in) a speech EFFERENCE_COPY when playback ends."""
         clean_id = str(output_id or "").strip()
         env = self._get_speech_copy_env(clean_id)
         if env is None:
             return False
         now = self.ctx.now_ms()
-        env.onset_ms = now
-        env.stage_onset_ms = now
-        env.tau_p_ms = float(post_tau_p_ms)
         new_payload = dict(env.payload) if isinstance(env.payload, Mapping) else {}
         new_payload.pop("in_flight", None)
+        self._speech_copies.pop(clean_id, None)
         if interrupted:
             actual = str(spoken_text or "").strip()
             new_payload["interrupted"] = True
@@ -113,10 +111,24 @@ class ActionSubsystem(BaseSubsystem):
                 if actual
                 else "（动作副本）刚要开口即被打断（未发出声音）"
             )
-        else:
-            new_payload["delivered"] = True
+            self._store.remove(env.signal_id)
+            self.emit(
+                SignalKind.EFFERENCE_COPY,
+                new_payload,
+                p0=0.85,
+                u0=0.82,
+                tau_p_ms=float(post_tau_p_ms),
+                tau_r_ms=1000.0,
+                kappa=0.0,
+                anchor_id=None,
+            )
+            return True
+
+        elapsed = max(0, now - env.stage_onset_ms) if env.stage_onset_ms is not None else 0
+        env.onset_ms = now
+        env.tau_p_ms = max(float(post_tau_p_ms), float(elapsed) + float(post_tau_p_ms))
+        new_payload["delivered"] = True
         env.payload = new_payload
-        self._speech_copies.pop(clean_id, None)
         self.ctx.notify_signal_changed()
         return True
 
@@ -127,15 +139,11 @@ class ActionSubsystem(BaseSubsystem):
         *,
         post_tau_p_ms: float = 6000.0,
     ) -> bool:
-        """Mark a speech EFFERENCE_COPY as blocked/undelivered."""
+        """Escalate a blocked/undelivered speech EFFERENCE_COPY as an urgent root pulse."""
         clean_id = str(output_id or "").strip()
         env = self._get_speech_copy_env(clean_id)
         if env is None:
             return False
-        now = self.ctx.now_ms()
-        env.onset_ms = now
-        env.stage_onset_ms = now
-        env.tau_p_ms = float(post_tau_p_ms)
         new_payload = dict(env.payload) if isinstance(env.payload, Mapping) else {}
         new_payload.pop("in_flight", None)
         new_payload["failed"] = True
@@ -146,9 +154,18 @@ class ActionSubsystem(BaseSubsystem):
             if ch
             else f"（动作副本）外显发送受阻：{reason}"
         )
-        env.payload = new_payload
         self._speech_copies.pop(clean_id, None)
-        self.ctx.notify_signal_changed()
+        self._store.remove(env.signal_id)
+        self.emit(
+            SignalKind.EFFERENCE_COPY,
+            new_payload,
+            p0=0.85,
+            u0=0.82,
+            tau_p_ms=float(post_tau_p_ms),
+            tau_r_ms=1000.0,
+            kappa=0.0,
+            anchor_id=None,
+        )
         return True
 
     def on_broadcast(self, packet: BroadcastPacket, ctx: RuntimeContext) -> None:
@@ -181,11 +198,11 @@ class ActionSubsystem(BaseSubsystem):
                 SignalKind.EFFERENCE_COPY,
                 payload,
                 p0=0.85,
-                u0=0.04,
+                u0=0.0,
                 tau_p_ms=30_000.0,
                 tau_r_ms=1000.0,
                 kappa=0.0,
-                stage_onset_ms=ctx.now_ms(),
+                anchor_id=focus.signal_id,
             )
 
             handler = self._tools.get(tool_name)
@@ -256,11 +273,11 @@ class ActionSubsystem(BaseSubsystem):
             SignalKind.EFFERENCE_COPY,
             payload,
             p0=0.85,
-            u0=0.04,
+            u0=0.0,
             tau_p_ms=6000.0,
             tau_r_ms=1000.0,
             kappa=0.0,
-            stage_onset_ms=ctx.now_ms(),
+            anchor_id=focus.signal_id,
         )
 
         # Prune stale speech copy mappings before registering the new output_id.

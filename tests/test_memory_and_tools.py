@@ -481,11 +481,12 @@ def test_long_tool_output_extracts_discrete_impressions_and_is_searchable() -> N
     )
     clock.run_for(25_000)
 
-    assert len(store._entries) >= 2
+    # Multi-line tool returns synthesize into ONE compact summary event (never splitting disclaimers).
+    assert len(store._entries) == 1
     assert len(archive._entries) == 1
 
-    # Advance past recent_exclusion_ms and confirm individual impression is directly searchable.
-    clock.advance_to(120_000)
+    # Advance past recent_exclusion_ms (10min) and confirm summary is directly searchable.
+    clock.advance_to(620_000)
     hits = asyncio.run(store.search("下周二入职体检通知", k=3, now_ms=clock.now_ms()))
     assert hits and "入职体检通知" in hits[0].text
 
@@ -654,7 +655,8 @@ def test_preloaded_future_timestamp_recall_and_duplicate_text_refractory(tmp_pat
     clock2.run_for(50)
     assert len(store2._entries) == 2
 
-    sensory2.ingest("手机震动了一下", stimulus_kind="dialog")
+    # Query with partial cue (< 0.72 stage overlap) so Mode 2 emits once and blocks the duplicate ID.
+    sensory2.ingest("刚才手机好像震动了", stimulus_kind="dialog")
     clock2.run_for(5_000)
     echoes2 = [
         r for r in c2.trace.records

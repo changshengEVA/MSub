@@ -90,6 +90,9 @@ class BaseSubsystem:
         onset_ms: int | None = None,
         fired_count: int = 0,
         last_fired_ms: int | None = None,
+        tau_u_ms: float | None = None,
+        min_refire_interval_ms: int = 0,
+        anchor_id: str | None = None,
         notify: bool = True,
     ) -> SignalEnvelope:
         now = self.ctx.now_ms()
@@ -108,6 +111,9 @@ class BaseSubsystem:
             payload=dict(payload),
             fired_count=int(fired_count),
             last_fired_ms=int(last_fired_ms) if last_fired_ms is not None else None,
+            tau_u_ms=float(tau_u_ms) if tau_u_ms is not None else None,
+            min_refire_interval_ms=max(0, int(min_refire_interval_ms)),
+            anchor_id=str(anchor_id) if anchor_id is not None else None,
         )
         self._store.add(env)
         if notify:

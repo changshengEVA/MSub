@@ -225,3 +225,105 @@ def test_embedding_client_validation() -> None:
     bad2 = EmbeddingClient(ep, dimensions=4, request_fn=fake_zero)
     with pytest.raises(ModelAPIError):
         asyncio.run(bad2.embed(["zero"]))
+
+
+def test_dashscope_multimodal_embedding_client() -> None:
+    ep = Endpoint("https://dashscope.aliyuncs.com/api/v1", "qwen3-vl-embedding", "key", 30)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_ds(endpoint, route, payload):
+        calls.append((route, payload))
+        contents = payload["input"]["contents"]
+        n = len(contents)
+        return {
+            "output": {
+                "embeddings": [
+                    {"index": n - 1 - i, "embedding": [0.5, 0.5, 0.5, 0.5], "type": "text"}
+                    for i in range(n)
+                ]
+            }
+        }
+
+    client = EmbeddingClient(ep, dimensions=4, request_fn=fake_ds)
+    assert client.supports_images is True
+
+    # Text batch via backward-compatible embed().
+    vecs_t = asyncio.run(client.embed(["你好", "世界"]))
+    assert len(vecs_t) == 2 and all(len(v) == 4 for v in vecs_t)
+    assert calls[0][0] == "services/embeddings/multimodal-embedding/multimodal-embedding"
+    assert calls[0][1]["parameters"] == {"dimension": 4, "enable_fusion": False}
+    assert calls[0][1]["input"] == {"contents": [{"text": "你好"}, {"text": "世界"}]}
+
+    # Image batch via embed_images().
+    red_uri = "data:image/png;base64,AAAA"
+    vecs_i = asyncio.run(client.embed_images([red_uri]))
+    assert len(vecs_i) == 1 and len(vecs_i[0]) == 4
+    assert calls[1][1]["input"] == {"contents": [{"image": red_uri}]}
+
+    # Mixed multimodal batch via embed_multimodal().
+    vecs_m = asyncio.run(client.embed_multimodal([{"text": "红色"}, {"image": red_uri}]))
+    assert len(vecs_m) == 2
+
+    # OpenAI text-only endpoint rejects image inputs cleanly.
+    oa = EmbeddingClient(Endpoint("https://api.example.com/v1", "text-embedding-3-small", "key", 10))
+    assert oa.supports_images is False
+    with pytest.raises(ValueError):
+        asyncio.run(oa.embed_images([red_uri]))
+
+    # Invalid image URI rejected before calling API.
+    with pytest.raises(ValueError):
+        asyncio.run(client.embed_images(["not-a-uri"]))
+
+
+def test_dashscope_multimodal_url_normalization() -> None:
+    calls: list[tuple[str, str]] = []
+
+    async def fake_ok(endpoint, route, payload):
+        calls.append((endpoint.base_url, route))
+        if route == "embeddings":
+            return {"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0, 0.0]}]}
+        return {"output": {"embeddings": [{"index": 0, "embedding": [1.0, 0.0, 0.0, 0.0]}]}}
+
+    # 1) compatible-mode/v1 + qwen3-vl-embedding -> normalized to /api/v1 native route.
+    compat_mm = EmbeddingClient(
+        Endpoint("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-vl-embedding", "key", 30),
+        dimensions=4,
+        request_fn=fake_ok,
+    )
+    assert compat_mm.supports_images is True
+    assert compat_mm.endpoint.base_url == "https://dashscope.aliyuncs.com/api/v1"
+    vecs = asyncio.run(compat_mm.embed(["归一化测试"]))
+    assert len(vecs) == 1 and len(vecs[0]) == 4
+    assert calls[-1] == (
+        "https://dashscope.aliyuncs.com/api/v1",
+        "services/embeddings/multimodal-embedding/multimodal-embedding",
+    )
+
+    # 2) Full multimodal-embedding URL -> does not double the suffix.
+    full_mm = EmbeddingClient(
+        Endpoint(
+            "https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding",
+            "qwen3-vl-embedding",
+            "key",
+            30,
+        ),
+        dimensions=4,
+        request_fn=fake_ok,
+    )
+    assert full_mm.endpoint.base_url == "https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding"
+    asyncio.run(full_mm.embed(["不重复拼接"]))
+    assert calls[-1] == (
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding",
+        "multimodal-embedding",
+    )
+
+    # 3) compatible-mode/v1 + text-embedding-v4 -> stays OpenAI-compatible text-only mode.
+    compat_text = EmbeddingClient(
+        Endpoint("https://dashscope.aliyuncs.com/compatible-mode/v1", "text-embedding-v4", "key", 30),
+        dimensions=4,
+        request_fn=fake_ok,
+    )
+    assert compat_text.supports_images is False
+    assert compat_text.endpoint.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    asyncio.run(compat_text.embed(["文本兼容模式"]))
+    assert calls[-1] == ("https://dashscope.aliyuncs.com/compatible-mode/v1", "embeddings")

@@ -378,11 +378,10 @@ def test_prudent_reinforcement_2hop_deep_recall_and_sleep_export() -> None:
 
     backend = _ScriptedBackend([
         "<thought>完全不相干的想法。</thought>",
-        "<thought>嗯，先听着。</thought>",
-        "<thought>先等等看。</thought>",
         '<volition channel="im_qq">我记得思妹饭确实在调试 MSub 记忆图谱模块。</volition>',
     ])
-    cons = ReasoningSubsystem(backend, startup_latency_ms=0)
+    # startup_latency_ms=250 coalesces the 100ms zero-U companion memory echo into the turn via sample_stage().
+    cons = ReasoningSubsystem(backend, startup_latency_ms=250)
     memory = MemorySubsystem(store, graph=graph, min_latency_ms=100, refractory_ms=1_000)
     UnconsciousContainer(clock, [sensory, cons, memory])
 
@@ -462,3 +461,236 @@ def test_legacy_v1_entries_jsonl_migration(tmp_path: Path) -> None:
     # Adding a new event continues sequence numbering cleanly from emb:8.
     new_id = asyncio.run(store.add_event("新版本记忆", created_ms=20_000, channel="im_qq"))
     assert new_id == "emb:8"
+
+
+# 7. Stage 4.1 regression probes: subsymbolic noise, cross-modal continuity, multiline tool return, echo cascade
+def test_stage41_subsymbolic_noise_cross_modal_continuity_and_multiline_tool_consolidation() -> None:
+    # 7a. Screen grid diffs, IME flicker, and gaze sampling tools do not pollute episodic store.
+    consolidator = RuleConsolidator()
+    gaze_and_screen = [
+        RawEpisodeItem(
+            timestamp_ms=1_000,
+            signal_id="vis:1",
+            kind=SignalKind.SENSORY_ONSET,
+            text="监视器屏幕的多个区域(1,2)发生画面变化",
+            urgency_u=0.52,
+            is_unclosed=False,
+            stimulus_kind="env",
+            origin="vision_desktop",
+        ),
+        RawEpisodeItem(
+            timestamp_ms=2_000,
+            signal_id="cons:1",
+            kind=SignalKind.VOLITION,
+            text="0.52, 0.43",
+            urgency_u=0.82,
+            is_unclosed=False,
+            tool="gaze",
+        ),
+        RawEpisodeItem(
+            timestamp_ms=2_200,
+            signal_id="vis:2",
+            kind=SignalKind.SENSORY_ONSET,
+            text="（工具返回 · gaze）已将视线移至 (0.52, 0.43)",
+            urgency_u=0.70,
+            is_unclosed=False,
+            stimulus_kind="tool",
+            origin="vision_desktop",
+        ),
+    ]
+    res_gaze = asyncio.run(consolidator.consolidate(gaze_and_screen))
+    assert res_gaze.events == []
+
+    # 7b. Multi-line email tool return with English disclaimer footer collapses to ONE summary event.
+    mail_items = [
+        RawEpisodeItem(
+            timestamp_ms=5_000,
+            signal_id="cons:2",
+            kind=SignalKind.VOLITION,
+            text="example survey",
+            urgency_u=0.82,
+            is_unclosed=False,
+            tool="gmail_search",
+        ),
+        RawEpisodeItem(
+            timestamp_ms=5_500,
+            signal_id="txt:1",
+            kind=SignalKind.SENSORY_ONSET,
+            text=(
+                "（工具返回 · gmail_search）[id=abc] 2026-12-28 | Research Team | Annual Survey\n"
+                "country's equivalent) in compensation via an electronic gift code\n"
+                "If you don't want to be contacted about this research, you can opt out"
+            ),
+            urgency_u=0.80,
+            is_unclosed=False,
+            stimulus_kind="tool",
+            origin="chat_desktop",
+        ),
+    ]
+    res_mail = asyncio.run(consolidator.consolidate(mail_items))
+    assert len(res_mail.events) == 1
+    assert "返回摘要：" in res_mail.events[0].fact
+    assert not any(ev.fact.startswith("调用工具 gmail_search（参数：example survey），返回：If you don't want") for ev in res_mail.events)
+
+    # 7c. Cross-modal vision_camera env pulse mid-dialog NEVER flushes/splits chat_desktop episode,
+    #     and MEMORY_ECHO / own VOLITION NEVER trigger secondary memory retrieval.
+    clock = VirtualClock(0)
+    sensory = TextSensorySubsystem()
+    store = KeywordMemoryStore()
+    memory = MemorySubsystem(store, min_latency_ms=100, episode_settle_ms=30_000)
+    container = UnconsciousContainer(clock, [sensory, memory])
+    memory.add_memory("昨天主人说喜欢喝乌龙茶")
+    clock.run_for(50)
+
+    sensory.ingest(
+        "帮我查查今天日程",
+        stimulus_kind="dialog",
+        origin="chat_desktop",
+        extra_payload={"sender_role": "owner"},
+    )
+    clock.advance_to(2_000)
+    # Weak ambient camera motion mid-dialog must NOT flush the active chat_desktop episode.
+    sensory.ingest(
+        "监视器屏幕的多个区域(2,2)发生画面变化",
+        stimulus_kind="env",
+        origin="vision_camera",
+        u0=0.52,
+        extra_payload={"modality": "vision"},
+    )
+    assert len(memory._episode_items) == 1
+    assert memory._episode_active_origin == "chat_desktop"
+
+    # Gaze call & return must NOT enter the episode buffer.
+    cons_probe = ReasoningSubsystem(_ScriptedBackend([]), startup_latency_ms=0)
+    del cons_probe
+    sensory.ingest(
+        "（工具返回 · gaze）已定睛 (0.20, 0.30)",
+        stimulus_kind="tool",
+        origin="vision_desktop",
+    )
+    assert len(memory._episode_items) == 1
+
+    # Emitting a MEMORY_ECHO or VOLITION directly must NOT trigger DIAG_MEMORY_RETRIEVAL.
+    retrievals_before = sum(1 for r in container.trace.records if r.event_type == "DIAG_MEMORY_RETRIEVAL")
+    memory.emit(
+        SignalKind.MEMORY_ECHO,
+        {"text": "（记忆回声）乌龙茶"},
+        p0=0.7,
+        u0=0.85,
+        tau_p_ms=20_000,
+    )
+    clock.run_for(500)
+    retrievals_after = sum(1 for r in container.trace.records if r.event_type == "DIAG_MEMORY_RETRIEVAL")
+    assert retrievals_after == retrievals_before
+
+
+def test_quoted_sticker_placeholder_and_failed_speech_delivery_do_not_pollute_memory() -> None:
+    clock = VirtualClock(0)
+    sensory = TextSensorySubsystem()
+    store = KeywordMemoryStore()
+    archive = InMemoryArchiveStore()
+    memory = MemorySubsystem(store, archive=archive, min_latency_ms=100, episode_settle_ms=10_000)
+    backend = _ScriptedBackend([])
+    cons = ReasoningSubsystem(backend, startup_latency_ms=0)
+    action = ActionSubsystem()
+    container = UnconsciousContainer(clock, [sensory, cons, memory, action])
+
+    memory.add_memory("主人提醒过不要在群里乱接动画表情梗")
+    clock.run_for(50)
+
+    # 1. Owner quoted sticker in a public group (stim_kind="env", u0=0.58) must produce 0 raw items & 0 retrievals.
+    retrievals_before = sum(1 for r in container.trace.records if r.event_type == "DIAG_MEMORY_RETRIEVAL")
+    sensory.ingest(
+        "[引用「好女孩」] [动画表情]",
+        stimulus_kind="env",
+        origin="im_qq_g100",
+        u0=0.58,
+        extra_payload={
+            "platform": "qq",
+            "channel_scope": "group",
+            "sender_role": "owner",
+            "sender_name": "主人",
+            "has_media": True,
+            "raw_text": "[动画表情]",
+        },
+    )
+    clock.run_for(300)
+    retrievals_after_sticker = sum(1 for r in container.trace.records if r.event_type == "DIAG_MEMORY_RETRIEVAL")
+    assert memory._episode_items == []
+    assert retrievals_after_sticker == retrievals_before
+
+    # Un-mentioned owner group text banter (u0=0.58 < min_encode_urgency=0.75) also stays out of long-term buffer.
+    sensory.ingest(
+        "我也跟着复读一句好女孩",
+        stimulus_kind="env",
+        origin="im_qq_g100",
+        u0=0.58,
+        extra_payload={
+            "platform": "qq",
+            "channel_scope": "group",
+            "sender_role": "owner",
+            "sender_name": "主人",
+        },
+    )
+    clock.run_for(300)
+    assert memory._episode_items == []
+
+    # Wait past any unrelated window and check RuleConsolidator residual strips quoted prefix too.
+    res = asyncio.run(
+        RuleConsolidator().consolidate([
+            RawEpisodeItem(
+                timestamp_ms=1_000,
+                signal_id="s_q1",
+                kind=SignalKind.SENSORY_ONSET,
+                text="[引用「这是一段很长的被引用群友发言超过十六个字的内容」] [动画表情]",
+                urgency_u=0.85,
+                is_unclosed=False,
+                stimulus_kind="dialog",
+                origin="im_qq_g100",
+                sender_role="owner",
+            )
+        ])
+    )
+    assert res.events == []
+
+    # 2. Outbound speech volition that fails delivery (result 120) must be rolled back,
+    #    and neither the failed volition nor the delivery_error system notice enters permanent memory.
+    clock.advance_to(2_000)
+    cons.emit(
+        SignalKind.VOLITION,
+        {"text": "这条回复一会儿会发送失败", "channel": "im_qq_g100"},
+        p0=0.90,
+        u0=0.0,
+        tau_p_ms=20_000.0,
+        tau_r_ms=1_150.0,
+        kappa=0.96,
+        tau_kappa_ms=25_300.0,
+        min_refire_interval_ms=1_000.0,
+    )
+    clock.advance_to(5_000)
+    assert len(action.outputs) == 1
+    out_meta = action.outputs[0][2]
+    output_id = out_meta["output_id"]
+    vol_focus_id = out_meta["focus_id"]
+    assert any(it.signal_id == vol_focus_id for it in memory._episode_items)
+
+    # Simulate transport failure (failed EFFERENCE_COPY + delivery_error system feedback).
+    assert action.fail_speech_output(output_id, "EventChecker Failed result 120")
+    sensory.ingest(
+        "（系统反馈）发往 im_qq_g100 的外显消息未送达：EventChecker Failed result 120",
+        stimulus_kind="system",
+        origin="im_qq_g100",
+        extra_payload={
+            "delivery_error": True,
+            "failed_output_id": output_id,
+            "failed_focus_id": vol_focus_id,
+            "failed_channel": "im_qq_g100",
+            "failure_reason": "EventChecker Failed result 120",
+        },
+    )
+    clock.advance_to(20_000)
+    assert memory._episode_items == []
+    # Only the pre-seeded memory may exist; zero failed volition or result 120 tombstones!
+    assert len(store.list_events()) == 1
+    assert asyncio.run(archive.search_archive("120")) == []
+    assert asyncio.run(archive.search_archive("发送失败")) == []
