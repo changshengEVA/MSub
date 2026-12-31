@@ -49,7 +49,6 @@ def _eval_full_model_at(records: list[TraceRecord], t_ms: int):
 def _sample_state(model: dict, default_params: ValveParams, t: int):
     pr = _last_le(model["param_hist"], t) or default_params
     envs = []
-    per_sig = {}
     for sig in model["signals"]:
         if t < sig["created_at"]:
             continue
@@ -59,7 +58,11 @@ def _sample_state(model: dict, default_params: ValveParams, t: int):
         if env is None:
             continue
         envs.append(env)
-        per_sig[sig["id"]] = (presence(env, t), urgency(env, t), kappa_at(env, t))
+    env_map = {e.signal_id: e for e in envs}
+    per_sig = {
+        e.signal_id: (presence(e, t, env_map=env_map, p_min=pr.p_min), urgency(e, t), kappa_at(e, t))
+        for e in envs
+    }
     th, _ = theta(envs, t, pr)
     return th, per_sig
 

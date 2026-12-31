@@ -8,6 +8,8 @@
     theta_max: 0.78,
     p_min: 0.02,
   };
+  const DEFAULT_TAU_U_MS = 1500.0;
+  const MAX_ANCHOR_HOPS = 4;
   const DAY_MS = 24 * 3600 * 1000;
   const HOUR_MS = 3600 * 1000;
   const MIN_MS = 60 * 1000;
@@ -66,15 +68,22 @@
     return base + offset;
   }
 
-  // ---- Pure dynamics matching src/msub/core/dynamics.py ----
+  // ---- Pure dynamics matching src/msub/core/dynamics.py (supports v1 legacy & v2) ----
   function effTauKappa(state) {
     return state.tau_kappa_ms === null || state.tau_kappa_ms === undefined
       ? state.tau_p_ms
       : state.tau_kappa_ms;
   }
 
+  function effTauU(state) {
+    return state.tau_u_ms === null || state.tau_u_ms === undefined
+      ? DEFAULT_TAU_U_MS
+      : state.tau_u_ms;
+  }
+
   function evalPresence(state, tMs) {
     if (state.stage_onset_ms === null || state.stage_onset_ms === undefined) return 0.0;
+    if (state.p0 <= 0.0) return 0.0;
     const dt = tMs - state.stage_onset_ms;
     if (dt <= 0) return state.p0;
     if (state.tau_p_ms <= 0) return 0.0;
@@ -90,7 +99,7 @@
     return state.kappa * Math.exp(-dt / tk);
   }
 
-  function evalUrgency(state, tMs) {
+  function evalUrgencyV1(state, tMs) {
     if (state.last_fired_ms === null || state.last_fired_ms === undefined) {
       const dtOnset = tMs - state.onset_ms;
       if (dtOnset <= 0) return state.u0;
@@ -106,11 +115,59 @@
     return kap * (1.0 - Math.exp(-dtFire / state.tau_r_ms));
   }
 
-  function evalVitality(state, tMs) {
+  function evalUrgency(state, tMs, dynamicsVersion = 2) {
+    if (dynamicsVersion < 2) {
+      return evalUrgencyV1(state, tMs);
+    }
+    if (state.last_fired_ms === null || state.last_fired_ms === undefined) {
+      const dtOnset = tMs - state.onset_ms;
+      let uPulse = 0.0;
+      if (state.u0 <= 0.0) {
+        uPulse = 0.0;
+      } else if (dtOnset <= 0) {
+        uPulse = state.u0;
+      } else {
+        const tu = effTauU(state);
+        uPulse = tu > 0.0 ? state.u0 * Math.exp(-dtOnset / tu) : 0.0;
+      }
+
+      const kap = evalKappa(state, tMs);
+      let uRech = 0.0;
+      if (kap <= 0.0 || dtOnset <= 0) {
+        uRech = 0.0;
+      } else if (state.tau_r_ms <= 0.0) {
+        uRech = kap;
+      } else {
+        uRech = kap * (1.0 - Math.exp(-dtOnset / state.tau_r_ms));
+      }
+      return Math.max(uPulse, uRech);
+    }
+    const kap = evalKappa(state, tMs);
+    if (kap <= 0.0) return 0.0;
+    const tAbs = Math.max(0, Math.trunc(state.min_refire_interval_ms || 0));
+    const dtRec = (tMs - state.last_fired_ms) - tAbs;
+    if (dtRec <= 0) return 0.0;
+    if (state.tau_r_ms <= 0.0) return kap;
+    return kap * (1.0 - Math.exp(-dtRec / state.tau_r_ms));
+  }
+
+  function evalVitality(state, tMs, dynamicsVersion = 2, pMin = DEFAULT_PARAMS.p_min) {
     const armedU = state.last_fired_ms === null || state.last_fired_ms === undefined
-      ? evalUrgency(state, tMs)
+      ? evalUrgency(state, tMs, dynamicsVersion)
       : 0.0;
-    return Math.max(evalPresence(state, tMs), evalKappa(state, tMs), armedU);
+    let pendingV = 0.0;
+    if (
+      dynamicsVersion >= 2 &&
+      (state.stage_onset_ms === null || state.stage_onset_ms === undefined) &&
+      state.anchor_id !== null &&
+      state.anchor_id !== undefined &&
+      state.p0 > pMin
+    ) {
+      const dt = Math.max(0, tMs - state.onset_ms);
+      const tu = effTauU(state);
+      pendingV = tu > 0.0 ? state.p0 * Math.exp(-dt / tu) : 0.0;
+    }
+    return Math.max(evalPresence(state, tMs), evalKappa(state, tMs), armedU, pendingV);
   }
 
   function cloneState(data) {
@@ -128,6 +185,9 @@
       stage_onset_ms: data.stage_onset_ms === null || data.stage_onset_ms === undefined ? null : Number(data.stage_onset_ms),
       fired_count: Number(data.fired_count || 0),
       last_fired_ms: data.last_fired_ms === null || data.last_fired_ms === undefined ? null : Number(data.last_fired_ms),
+      tau_u_ms: data.tau_u_ms === null || data.tau_u_ms === undefined ? null : Number(data.tau_u_ms),
+      min_refire_interval_ms: Number(data.min_refire_interval_ms || 0),
+      anchor_id: data.anchor_id === null || data.anchor_id === undefined ? null : String(data.anchor_id),
       payload: data.payload && typeof data.payload === "object" ? { ...data.payload } : { text: String(data.payload || "") },
     };
   }
@@ -148,6 +208,7 @@
     let nextWakeMs = null;
     let nextEventMs = null;
     let pendingEvents = 0;
+    let dynamicsVersion = 1;
 
     const allSignals = [];
     const sigMap = new Map();
@@ -194,11 +255,38 @@
       return stateAt(sig, t) !== null;
     }
 
+    function resolveRootState(sig, st, t) {
+      let curSt = st;
+      const visited = new Set([sig.id]);
+      let hops = 0;
+      while (curSt && curSt.anchor_id !== null && curSt.anchor_id !== undefined) {
+        if (hops >= MAX_ANCHOR_HOPS) return null;
+        const aid = curSt.anchor_id;
+        if (visited.has(aid)) return null;
+        const nextSig = sigMap.get(aid);
+        if (!nextSig || !rawAliveAt(nextSig, t)) return null;
+        const nextSt = stateAt(nextSig, t);
+        if (!nextSt) return null;
+        visited.add(aid);
+        curSt = nextSt;
+        hops++;
+      }
+      return curSt;
+    }
+
     function calcP(sig, t) {
       if (!rawAliveAt(sig, t)) return 0.0;
       const st = stateAt(sig, t);
       if (!st) return 0.0;
-      return evalPresence(st, t);
+      const pRaw = evalPresence(st, t);
+      if (dynamicsVersion < 2 || pRaw <= 0.0 || st.anchor_id === null || st.anchor_id === undefined) {
+        return pRaw;
+      }
+      const rootSt = resolveRootState(sig, st, t);
+      if (!rootSt) return 0.0;
+      const pRoot = evalPresence(rootSt, t);
+      if (pRoot <= paramsAt(t).p_min) return 0.0;
+      return Math.min(pRaw, pRoot);
     }
 
     function calcKappa(sig, t) {
@@ -212,7 +300,7 @@
       if (!rawAliveAt(sig, t)) return 0.0;
       const st = stateAt(sig, t);
       if (!st) return 0.0;
-      return evalUrgency(st, t);
+      return evalUrgency(st, t, dynamicsVersion);
     }
 
     function inStageAt(sig, t) {
@@ -226,7 +314,24 @@
       const pr = paramsAt(t);
       const st = stateAt(sig, t);
       if (!st) return false;
-      return evalVitality(st, t) > pr.p_min;
+      const p = calcP(sig, t);
+      const k = evalKappa(st, t);
+      const armedU = st.last_fired_ms === null || st.last_fired_ms === undefined
+        ? evalUrgency(st, t, dynamicsVersion)
+        : 0.0;
+      let pendingV = 0.0;
+      if (
+        dynamicsVersion >= 2 &&
+        (st.stage_onset_ms === null || st.stage_onset_ms === undefined) &&
+        st.anchor_id !== null &&
+        st.anchor_id !== undefined &&
+        st.p0 > pr.p_min
+      ) {
+        const dt = Math.max(0, t - st.onset_ms);
+        const tu = effTauU(st);
+        pendingV = tu > 0.0 ? st.p0 * Math.exp(-dt / tu) : 0.0;
+      }
+      return Math.max(p, k, armedU, pendingV) > pr.p_min;
     }
 
     function calcTheta(t) {
@@ -237,6 +342,7 @@
         if (!rawAliveAt(sig, t)) continue;
         const st = stateAt(sig, t);
         if (!st) continue;
+        if (dynamicsVersion >= 2 && st.anchor_id !== null && st.anchor_id !== undefined) continue;
         const p = evalPresence(st, t);
         if (p > pr.p_min) sumP += p;
       }
@@ -312,7 +418,12 @@
         maxRecordT = t;
       }
 
-      if (type === "SIGNAL_EMITTED") {
+      if (type === "TRACE_META") {
+        if (Number.isFinite(Number(d.dynamics_version))) {
+          dynamicsVersion = Number(d.dynamics_version);
+        }
+        return;
+      } else if (type === "SIGNAL_EMITTED") {
         const isBaseline = Boolean(d._baseline_snapshot);
         const st = cloneState(d);
         const mappedKind = KIND_MAP[st.kind] || st.kind;
@@ -493,7 +604,7 @@
         appendLog({ t, type: "system", text: String(d.message || "") });
       } else if (type === "SUBSYSTEM_ERROR") {
         appendLog({ t, type: "system", text: `[错误/${String(d.source || "?")}] ${String(d.error || "")}` });
-      } else if (type.startsWith("DIAG_")) {
+      } else if (type === "COALITION_MERGED" || type === "COALITION_DISSOLVED" || type.startsWith("DIAG_")) {
         diagnostics.push({ seq, t, type, data: d });
       }
     }
@@ -564,6 +675,7 @@
       nextWakeMs = null;
       nextEventMs = null;
       pendingEvents = 0;
+      dynamicsVersion = 1;
       allSignals.length = 0;
       sigMap.clear();
       broadcasts.length = 0;
@@ -588,6 +700,7 @@
       get nextWakeMs() { return nextWakeMs; },
       get nextEventMs() { return nextEventMs; },
       get pendingEvents() { return pendingEvents; },
+      get dynamicsVersion() { return dynamicsVersion; },
       allSignals,
       broadcasts,
       logs,

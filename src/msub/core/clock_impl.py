@@ -126,6 +126,9 @@ class VirtualClock:
     def sleep(self, ms: int) -> Awaitable[None]:
         return _Sleep(ms)
 
+    def sample_stage(self) -> tuple[int, tuple[Any, ...]]:
+        return 0, ()
+
     def spawn(self, coro: Coroutine[Any, Any, Any]) -> _VirtualTask:
         return _VirtualTask(self, coro, self._on_task_error)
 

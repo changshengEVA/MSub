@@ -115,6 +115,8 @@ def envelope_from_state_dict(state: Mapping[str, Any]) -> SignalEnvelope:
     tk = state.get("tau_kappa_ms")
     so = state.get("stage_onset_ms")
     lf = state.get("last_fired_ms")
+    tu = state.get("tau_u_ms")
+    aid = state.get("anchor_id")
     return SignalEnvelope(
         signal_id=str(state.get("signal_id", "")),
         source=_normalize_source(state.get("source", "")),
@@ -130,6 +132,9 @@ def envelope_from_state_dict(state: Mapping[str, Any]) -> SignalEnvelope:
         payload=payload,
         fired_count=int(state.get("fired_count", 0)),
         last_fired_ms=int(lf) if lf is not None else None,
+        tau_u_ms=float(tu) if tu is not None else None,
+        min_refire_interval_ms=int(state.get("min_refire_interval_ms", 0) or 0),
+        anchor_id=str(aid) if aid is not None else None,
     )
 
 
@@ -470,11 +475,16 @@ def slice_trace(
     end_i = max(start_i, int(end_ms))
 
     active_params = ValveParams()
+    dynamics_version: int | None = None
     live_states: dict[str, dict[str, Any]] = {}
     pending_llm_ctx: dict[int, TraceRecord] = {}
 
     in_window: list[TraceRecord] = []
     for rec in records:
+        if rec.event_type == "TRACE_META" and rec.timestamp_ms <= end_i:
+            dv = rec.data.get("dynamics_version")
+            if dv is not None:
+                dynamics_version = int(dv)
         if rec.timestamp_ms < start_i:
             et = rec.event_type
             d = rec.data
@@ -513,10 +523,10 @@ def slice_trace(
             if isinstance(pl, Mapping) and pl.get("gen_id") is not None:
                 referenced_gids.add(int(pl["gen_id"]))
 
+    cand_map = {sid: envelope_from_state_dict(st) for sid, st in live_states.items()}
     baseline_envs: list[SignalEnvelope] = []
-    for st in live_states.values():
-        env = envelope_from_state_dict(st)
-        if vitality(env, start_i) > _BASELINE_VITALITY_EPS:
+    for env in cand_map.values():
+        if vitality(env, start_i, env_map=cand_map) > _BASELINE_VITALITY_EPS:
             baseline_envs.append(env)
     baseline_envs.sort(key=lambda e: (e.onset_ms, e.signal_id))
 
@@ -565,6 +575,13 @@ def slice_trace(
         },
         wall_ms=wall_start,
     )
+    if dynamics_version is not None:
+        _push(
+            "TRACE_META",
+            start_i,
+            {"dynamics_version": dynamics_version, "_baseline_snapshot": True},
+            wall_ms=wall_start,
+        )
     _push(
         "PARAMS_CHANGED",
         start_i,
@@ -704,10 +721,13 @@ def sample_clip_dynamics(clip: ClipSlice, *, uniform_points: int = 260) -> dict[
             if env is None:
                 continue
             live_envs.append(env)
-            src = sig["source"]
+
+        env_map_t = {e.signal_id: e for e in live_envs}
+        for env in live_envs:
+            src = env.source
             if src in u_max:
                 u_val = urgency(env, t)
-                p_val = presence(env, t)
+                p_val = presence(env, t, env_map=env_map_t, p_min=pr.p_min)
                 if u_val > u_max[src]:
                     u_max[src] = u_val
                 if p_val > p_max[src]:
@@ -866,6 +886,9 @@ def detect_anomalies(clip: ClipSlice) -> list[dict[str, Any]]:
 
         elif et == "DIAG_LLM_CONTEXT" and not d.get("_baseline_snapshot"):
             expired_titles: list[str] = []
+            env_map_now: dict[str, SignalEnvelope] = {}
+            env_map_prev: dict[str, SignalEnvelope] = {}
+            pairs: list[tuple[dict[str, Any], SignalEnvelope, SignalEnvelope]] = []
             for sig in signals:
                 if t < sig["created_at"]:
                     continue
@@ -875,8 +898,12 @@ def detect_anomalies(clip: ClipSlice) -> list[dict[str, Any]]:
                 env_prev: SignalEnvelope | None = _last_le(sig["versions"], t - 15_000)
                 if env_now is None or env_prev is None:
                     continue
-                p_now = presence(env_now, t)
-                p_prev = presence(env_prev, t - 15_000)
+                env_map_now[env_now.signal_id] = env_now
+                env_map_prev[env_prev.signal_id] = env_prev
+                pairs.append((sig, env_now, env_prev))
+            for sig, env_now, env_prev in pairs:
+                p_now = presence(env_now, t, env_map=env_map_now)
+                p_prev = presence(env_prev, t - 15_000, env_map=env_map_prev)
                 if p_now <= P_MIN < p_prev:
                     txt = _truncate(str(env_now.payload.get("text", "")), 28)
                     expired_titles.append(f"{sig['id']}({txt})")
@@ -1293,11 +1320,12 @@ def build_report_md(clip: ClipSlice, *, svg_filename: str = "dynamics.svg") -> s
     else:
         lines.append("| 信号 ID | 来源 / 类型 | P(t0) | U(t0) | κ(t0) | 内容摘要 |")
         lines.append("| --- | --- | --- | --- | --- | --- |")
+        base_env_map = {e.signal_id: e for e in clip.baseline_envelopes}
         for env in clip.baseline_envelopes:
             txt = _truncate(str(env.payload.get("text", "")), 64).replace("|", "\\|")
             lines.append(
                 f"| `{env.signal_id}` | `{env.source}` / `{env.kind.value}` | "
-                f"{presence(env, clip.start_ms):.3f} | {urgency(env, clip.start_ms):.3f} | "
+                f"{presence(env, clip.start_ms, env_map=base_env_map):.3f} | {urgency(env, clip.start_ms):.3f} | "
                 f"{kappa_at(env, clip.start_ms):.3f} | {txt} |"
             )
     lines.append("")
@@ -1421,12 +1449,13 @@ def build_report_html(clip: ClipSlice, svg_markup: str) -> str:
         anomaly_html = "\n".join(cards)
 
     base_rows: list[str] = []
+    base_env_map = {e.signal_id: e for e in clip.baseline_envelopes}
     for env in clip.baseline_envelopes:
         base_rows.append(
             "<tr>"
             f'<td class="mono">{html.escape(env.signal_id)}</td>'
             f'<td class="mono">{html.escape(env.source)} / {html.escape(env.kind.value)}</td>'
-            f'<td class="mono">{presence(env, clip.start_ms):.3f}</td>'
+            f'<td class="mono">{presence(env, clip.start_ms, env_map=base_env_map):.3f}</td>'
             f'<td class="mono">{urgency(env, clip.start_ms):.3f}</td>'
             f'<td class="mono">{kappa_at(env, clip.start_ms):.3f}</td>'
             f"<td>{html.escape(_truncate(str(env.payload.get('text', '')), 90))}</td>"

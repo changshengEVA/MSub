@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from msub.contracts.signals import StageItemSnapshot
 
 
 class CancelHandle(Protocol):
@@ -32,6 +35,10 @@ class RuntimeContext(Protocol):
 
     def spawn(self, coro: Coroutine[Any, Any, Any]) -> CancelHandle:
         """Spawn a background coroutine driven by the runtime clock."""
+        ...
+
+    def sample_stage(self) -> tuple[int, tuple[StageItemSnapshot, ...]]:
+        """Atomically read current (stage_version, stage_items) without destroying envelopes."""
         ...
 
     def sleep(self, ms: int) -> Awaitable[None]:

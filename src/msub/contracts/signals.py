@@ -41,6 +41,9 @@ class SignalEnvelope:
     payload: Any = None
     fired_count: int = 0
     last_fired_ms: int | None = None
+    tau_u_ms: float | None = None
+    min_refire_interval_ms: int = 0
+    anchor_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class StageItemSnapshot:
     is_unclosed: bool
     payload: Mapping[str, Any]
     fired_count: int = 1
+    anchor_id: str | None = None
 
 
 @dataclass(frozen=True)

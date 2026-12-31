@@ -1,13 +1,23 @@
-"""UnconsciousContainer: main event-driven zero-polling runtime loop."""
+"""UnconsciousContainer: main event-driven zero-polling runtime loop (dynamics v2)."""
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from typing import Any
 
 from msub.contracts.clock import CancelHandle
-from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind
+from msub.contracts.signals import BroadcastPacket, SignalEnvelope, SignalKind, StageItemSnapshot
 from msub.contracts.subsystem import IdentityCalibrator, PreValveCalibrator, Subsystem
-from msub.core.dynamics import ValveParams, find_next_crossing
+from msub.core.dynamics import (
+    DYNAMICS_VERSION,
+    ValveParams,
+    eff_tau_u,
+    find_next_crossing,
+    kappa_at,
+    raw_presence,
+    resolve_root_env,
+    urgency,
+    vitality,
+)
 from msub.core.trace import TraceLog, envelope_state_dict
 from msub.core.valve import CompetitionValve, StageSampler
 
@@ -29,6 +39,9 @@ class _ContainerContext:
 
     def notify_signal_changed(self) -> None:
         self._container.request_evaluate()
+
+    def sample_stage(self) -> tuple[int, tuple[StageItemSnapshot, ...]]:
+        return self._container.sample_stage()
 
     def spawn(self, coro: Coroutine[Any, Any, Any]) -> CancelHandle:
         return self._clock.spawn(coro)
@@ -56,6 +69,7 @@ class UnconsciousContainer:
         self._ctx = _ContainerContext(self, clock)
 
         self._broadcast_id: int = 0
+        self._stage_version: int = 0
         self._evaluating: bool = False
         self._pending: bool = False
         self._wake_handle: CancelHandle | None = None
@@ -65,6 +79,12 @@ class UnconsciousContainer:
 
         if hasattr(self._clock, "set_task_error_handler"):
             self._clock.set_task_error_handler(self._on_task_error)
+
+        self.trace.record(
+            "TRACE_META",
+            self._clock.now_ms(),
+            {"dynamics_version": DYNAMICS_VERSION},
+        )
 
         for sub in self._subsystems:
             if hasattr(sub, "bind"):
@@ -79,6 +99,10 @@ class UnconsciousContainer:
     @property
     def params(self) -> ValveParams:
         return self._params
+
+    @property
+    def stage_version(self) -> int:
+        return self._stage_version
 
     @property
     def next_wake_ms(self) -> int | None:
@@ -118,6 +142,21 @@ class UnconsciousContainer:
             self._pending = True
             return
         self.evaluate()
+
+    def sample_stage(self) -> tuple[int, tuple[StageItemSnapshot, ...]]:
+        """Atomically return (stage_version, on-stage snapshot) without mutating envelopes."""
+        now_ms = self._clock.now_ms()
+        collected = self._collect(now_ms)
+        stage = StageSampler.sample(collected, now_ms, self._params)
+        self.trace.record(
+            "DIAG_STAGE_SAMPLED",
+            now_ms,
+            {
+                "stage_version": self._stage_version,
+                "stage_ids": [item.signal_id for item in stage],
+            },
+        )
+        return self._stage_version, stage
 
     def _collect(self, now_ms: int) -> list[tuple[str, SignalEnvelope]]:
         collected: list[tuple[str, SignalEnvelope]] = []
@@ -182,6 +221,108 @@ class UnconsciousContainer:
                 {"signal_id": sid, "source": old.get("source"), "kind": old.get("kind")},
             )
 
+    def _record_env_update(self, env: SignalEnvelope, now_ms: int) -> None:
+        state = envelope_state_dict(env)
+        self._shadow[env.signal_id] = state
+        self.trace.record("ENVELOPE_UPDATED", now_ms, state)
+
+    def _dissolve_expired_coalitions(
+        self,
+        collected: list[tuple[str, SignalEnvelope]],
+        env_map: dict[str, SignalEnvelope],
+        now_ms: int,
+    ) -> None:
+        """Irreversibly seal companions whose root anchor has faded below p_min (before any re-ignition)."""
+        p_min = self._params.p_min
+        for _, env in collected:
+            if env.anchor_id is None or env.stage_onset_ms is None or env.p0 <= 0.0:
+                continue
+            root = resolve_root_env(env, env_map)
+            if root is not None and raw_presence(root, now_ms) > p_min:
+                continue
+            orig_anchor = env.anchor_id
+            env.p0 = 0.0
+            if env.kappa <= 0.0:
+                env.u0 = 0.0
+                if env.last_fired_ms is None:
+                    env.last_fired_ms = now_ms
+            self._stage_version += 1
+            self.trace.record(
+                "COALITION_DISSOLVED",
+                now_ms,
+                {
+                    "stage_version": self._stage_version,
+                    "signal_id": env.signal_id,
+                    "anchor_id": orig_anchor,
+                    "source": env.source,
+                    "kind": env.kind.value if hasattr(env.kind, "value") else str(env.kind),
+                },
+            )
+            self._record_env_update(env, now_ms)
+
+    def _settle_pending_companions(
+        self,
+        collected: list[tuple[str, SignalEnvelope]],
+        env_map: dict[str, SignalEnvelope],
+        now_ms: int,
+    ) -> bool:
+        """Settle anchor_id != None and stage_onset_ms is None signals atomically.
+
+        Returns True when any companion was stripped back to a root pulse and needs re-evaluation.
+        """
+        p_min = self._params.p_min
+        u_floor = self._params.u_floor
+        needs_reloop = False
+        for _, env in collected:
+            if env.anchor_id is None or env.stage_onset_ms is not None:
+                continue
+            root = resolve_root_env(env, env_map)
+            # Branch 3a: root is currently on stage -> freeze root anchor and merge silently.
+            if root is not None and raw_presence(root, now_ms) > p_min:
+                orig_anchor = env.anchor_id
+                env.anchor_id = root.signal_id
+                env.stage_onset_ms = now_ms
+                if env.kappa <= 0.0:
+                    env.last_fired_ms = now_ms
+                self._stage_version += 1
+                self.trace.record(
+                    "COALITION_MERGED",
+                    now_ms,
+                    {
+                        "stage_version": self._stage_version,
+                        "signal_id": env.signal_id,
+                        "anchor_id": orig_anchor,
+                        "root_anchor_id": root.signal_id,
+                        "source": env.source,
+                        "kind": env.kind.value if hasattr(env.kind, "value") else str(env.kind),
+                    },
+                )
+                self._record_env_update(env, now_ms)
+                continue
+
+            # Branch 3b: root is still off-stage and alive -> hold pending within tau_u TTL.
+            if (
+                root is not None
+                and root.stage_onset_ms is None
+                and vitality(root, now_ms, env_map=env_map, p_min=p_min) > p_min
+                and (now_ms - env.onset_ms) <= eff_tau_u(env)
+            ):
+                continue
+
+            # Branch 3c: root missing, faded, or pending TTL expired.
+            if urgency(env, now_ms) > u_floor or kappa_at(env, now_ms) > u_floor:
+                # Preserve urgent signals (e.g. long-running action failure/completion) as root pulses.
+                env.anchor_id = None
+                self._record_env_update(env, now_ms)
+                needs_reloop = True
+            else:
+                env.p0 = 0.0
+                env.u0 = 0.0
+                env.kappa = 0.0
+                env.last_fired_ms = now_ms
+                self._record_env_update(env, now_ms)
+        return needs_reloop
+
     def _on_wake(self) -> None:
         self._wake_handle = None
         self._next_wake_ms = None
@@ -229,21 +370,37 @@ class UnconsciousContainer:
                 now_ms = self._clock.now_ms()
                 collected = self._collect(now_ms)
                 self._sync_trace(collected, now_ms)
+                env_map = {env.signal_id: env for _, env in collected}
 
+                # Step 0: Irreversibly dissolve companions whose roots already faded.
+                self._dissolve_expired_coalitions(collected, env_map, now_ms)
+
+                # Step 1: Stateless winner-take-all competition valve (coalition pooled roots only).
                 decision = CompetitionValve.select(collected, now_ms, self._params)
-                if not decision.fired or decision.winner_env is None:
+                promoted_from: str | None = None
+                winner: SignalEnvelope | None = None
+
+                # Step 2: Activate winner, discharge, and promote to root if it was anchored.
+                if decision.fired and decision.winner_env is not None:
+                    winner = decision.winner_env
+                    promoted_from = winner.anchor_id
+                    winner.stage_onset_ms = now_ms
+                    winner.fired_count += 1
+                    winner.last_fired_ms = now_ms
+                    if winner.anchor_id is not None:
+                        winner.anchor_id = None
+                    self._stage_version += 1
+
+                # Step 3: Settle pending companions regardless of whether an ignition happened.
+                if self._settle_pending_companions(collected, env_map, now_ms):
+                    self._pending = True
+
+                if winner is None:
                     if not self._pending:
                         break
                     continue
 
-                # Atomic ignition transaction order:
-                # 1. Activate winner on stage AFTER valve decision (zero self-suppression),
-                #    and increment fired_count before sampling so snapshot reflects this firing.
-                winner = decision.winner_env
-                winner.stage_onset_ms = now_ms
-                winner.fired_count += 1
-
-                # 2. Freeze Stage & Focus snapshot (winner is now on stage).
+                # Step 4: Freeze Stage snapshot (including same-ms merged companions), log & fan-out.
                 stage = StageSampler.sample(collected, now_ms, self._params)
                 focus = next(
                     (item for item in stage if item.signal_id == winner.signal_id),
@@ -259,32 +416,26 @@ class UnconsciousContainer:
                     stage=stage,
                 )
 
-                # 3. Container-level discharge anchor BEFORE fan-out.
-                winner.last_fired_ms = now_ms
+                ign_data: dict[str, Any] = {
+                    "broadcast_id": packet.broadcast_id,
+                    "stage_version": self._stage_version,
+                    "focus_id": focus.signal_id,
+                    "focus_source": focus.source,
+                    "focus_kind": focus.kind.value if hasattr(focus.kind, "value") else str(focus.kind),
+                    "fired_count": int(focus.fired_count),
+                    "u": float(decision.winner_u),
+                    "theta": float(decision.threshold_theta),
+                    "stage_p_sum": float(decision.stage_p_sum),
+                    "stage_ids": [item.signal_id for item in stage],
+                    "candidates_digest": decision.candidates_digest,
+                    "focus_text": str(focus.payload.get("text", "")),
+                }
+                if promoted_from is not None:
+                    ign_data["promoted_from_anchor"] = promoted_from
+                self.trace.record("IGNITION_BROADCAST", now_ms, ign_data)
+                self._record_env_update(winner, now_ms)
 
-                # 4. Audit log (IGNITION_BROADCAST + ENVELOPE_UPDATED for discharged envelope).
-                self.trace.record(
-                    "IGNITION_BROADCAST",
-                    now_ms,
-                    {
-                        "broadcast_id": packet.broadcast_id,
-                        "focus_id": focus.signal_id,
-                        "focus_source": focus.source,
-                        "focus_kind": focus.kind.value if hasattr(focus.kind, "value") else str(focus.kind),
-                        "fired_count": int(focus.fired_count),
-                        "u": float(decision.winner_u),
-                        "theta": float(decision.threshold_theta),
-                        "stage_p_sum": float(decision.stage_p_sum),
-                        "stage_ids": [item.signal_id for item in stage],
-                        "candidates_digest": decision.candidates_digest,
-                        "focus_text": str(focus.payload.get("text", "")),
-                    },
-                )
-                discharged_state = envelope_state_dict(winner)
-                self._shadow[winner.signal_id] = discharged_state
-                self.trace.record("ENVELOPE_UPDATED", now_ms, discharged_state)
-
-                # 4. Non-blocking fan-out in registration order.
+                # Non-blocking fan-out in registration order.
                 for sub in self._subsystems:
                     try:
                         if getattr(sub, "is_streaming", False) and hasattr(sub, "on_interrupt_broadcast"):
@@ -298,9 +449,7 @@ class UnconsciousContainer:
                             {"source": sub.name, "phase": "on_broadcast", "error": f"{type(exc).__name__}: {exc}"},
                         )
 
-                # Re-loop so any synchronous emissions / discharges settle at same now_ms.
-
-            # 5. Final collect/trace sync & reschedule single earliest crossing wake.
+            # Final collect/trace sync & reschedule single earliest crossing wake.
             now_ms = self._clock.now_ms()
             collected = self._collect(now_ms)
             self._sync_trace(collected, now_ms)

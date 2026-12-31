@@ -26,6 +26,9 @@ def envelope_state_dict(env: SignalEnvelope) -> dict[str, Any]:
         "stage_onset_ms": int(env.stage_onset_ms) if env.stage_onset_ms is not None else None,
         "fired_count": int(env.fired_count),
         "last_fired_ms": int(env.last_fired_ms) if env.last_fired_ms is not None else None,
+        "tau_u_ms": float(env.tau_u_ms) if env.tau_u_ms is not None else None,
+        "min_refire_interval_ms": int(env.min_refire_interval_ms),
+        "anchor_id": str(env.anchor_id) if env.anchor_id is not None else None,
         "payload": env.payload,
     }
 

@@ -28,6 +28,7 @@ def _snapshot_of(env: SignalEnvelope, presence_p: float, t_ms: int) -> StageItem
         is_unclosed=kappa_at(env, t_ms) > 0.0,
         payload=_freeze_payload(env.payload),
         fired_count=int(env.fired_count),
+        anchor_id=env.anchor_id,
     )
 
 
@@ -40,9 +41,10 @@ class StageSampler:
         t_ms: int,
         params: ValveParams = ValveParams(),
     ) -> tuple[StageItemSnapshot, ...]:
+        env_map = {env.signal_id: env for _, env in envs_with_owner}
         items: list[tuple[float, str, StageItemSnapshot]] = []
         for _, env in envs_with_owner:
-            p = presence(env, t_ms)
+            p = presence(env, t_ms, env_map=env_map, p_min=params.p_min)
             if p > params.p_min:
                 items.append((p, env.signal_id, _snapshot_of(env, p, t_ms)))
         items.sort(key=lambda row: (-row[0], row[1]))
@@ -72,6 +74,7 @@ class CompetitionValve:
         params: ValveParams = ValveParams(),
     ) -> ValveDecision:
         envs = [env for _, env in envs_with_owner]
+        env_map = {env.signal_id: env for env in envs}
         th, stage_p_sum = theta(envs, t_ms, params)
 
         best_key: tuple[float, float, int, str] | None = None
@@ -81,9 +84,9 @@ class CompetitionValve:
         digest: list[dict[str, Any]] = []
 
         for env in envs:
-            if vitality(env, t_ms) <= params.p_min:
+            if vitality(env, t_ms, env_map=env_map, p_min=params.p_min) <= params.p_min:
                 continue
-            p = presence(env, t_ms)
+            p = presence(env, t_ms, env_map=env_map, p_min=params.p_min)
             u = urgency(env, t_ms)
             kap = kappa_at(env, t_ms)
             digest.append(

@@ -6,6 +6,7 @@ import random
 
 from msub.contracts import SignalEnvelope, SignalKind
 from msub.core import (
+    DEFAULT_TAU_U_MS,
     P_MIN,
     ValveParams,
     find_next_crossing,
@@ -27,6 +28,9 @@ def _env(
     tau_r: float = 3_000.0,
     kappa: float = 0.0,
     tau_kappa: float | None = None,
+    tau_u: float | None = None,
+    min_refire_ms: int = 0,
+    anchor_id: str | None = None,
     stage_onset: int | None = None,
     fired: int = 0,
     last_fired: int | None = None,
@@ -46,18 +50,23 @@ def _env(
         payload={"text": sid},
         fired_count=fired,
         last_fired_ms=last_fired,
+        tau_u_ms=tau_u,
+        min_refire_interval_ms=min_refire_ms,
+        anchor_id=anchor_id,
     )
 
 
 def test_presence_kappa_and_urgency_formulas() -> None:
-    # Off-stage signal has P(t) == 0.0 while armed U(t) and kappa(t) evolve over tau_kappa.
+    # Off-stage signal has P(t) == 0.0; armed pulse decays over tau_u (1500ms default) in parallel with kappa recharge.
     e = _env("a", onset=100, p0=0.8, u0=0.6, tau_p=10_000, tau_r=2_000, kappa=0.5, tau_kappa=60_000)
     assert presence(e, 100) == 0.0
     assert presence(e, 1_000) == 0.0
     assert math.isclose(kappa_at(e, 100), 0.5)
     assert math.isclose(kappa_at(e, 60_100), 0.5 * math.exp(-1.0))
     assert math.isclose(urgency(e, 100), 0.6)
-    assert math.isclose(urgency(e, 60_100), 0.6 * math.exp(-1.0))
+    expected_pulse_60s = 0.6 * math.exp(-60_000 / DEFAULT_TAU_U_MS)
+    expected_rech_60s = kappa_at(e, 60_100) * (1.0 - math.exp(-60_000 / 2_000))
+    assert math.isclose(urgency(e, 60_100), max(expected_pulse_60s, expected_rech_60s), rel_tol=1e-12)
     assert vitality(e, 100) == 0.6
 
     # On-stage activation & discharge at t = 1000ms.
@@ -177,3 +186,102 @@ def test_crossing_matches_bruteforce_seeded() -> None:
             assert max(urgency(e, found) for e in envs) > th_f
 
     assert checked_found >= 5
+
+
+def test_v2_pre_ignition_pulse_expires_and_no_ghost_ignition() -> None:
+    params = ValveParams()
+    # One-shot kappa=0 pulse arrives while stage is busy (Theta=0.78).
+    busy = [_env(f"b{i}", p0=1.0, tau_p=10_000.0, stage_onset=0) for i in range(4)]
+    pulse = _env("echo", onset=0, p0=0.70, u0=0.65, tau_p=20_000.0, tau_u=1500.0, kappa=0.0)
+    th0, _ = theta([*busy, pulse], 0, params)
+    assert math.isclose(th0, 0.78)
+    assert urgency(pulse, 0) < th0
+
+    # 5s later (even if stage cooled to U_floor=0.12), pulse has decayed far below U_floor -> zero ghost!
+    assert urgency(pulse, 5_000) < params.u_floor
+    assert find_next_crossing([pulse], 5_000, params) is None
+
+
+def test_v2_volition_brake_window_across_loads() -> None:
+    params = ValveParams()
+    scenarios = [
+        ("empty", 0.0),
+        ("dialog", 1.65),
+        ("saturated", 4.0),
+    ]
+    for label, other_p in scenarios:
+        envs = [
+            _env(
+                "vol",
+                onset=0,
+                p0=0.80,
+                u0=0.82,
+                tau_p=20_000.0,
+                tau_r=402.5,
+                kappa=0.98,
+                tau_kappa=30_000.0,
+                min_refire_ms=750,
+                stage_onset=0,
+                fired=1,
+                last_fired=0,
+            )
+        ]
+        n_full = int(other_p)
+        rem = other_p - n_full
+        for i in range(n_full):
+            envs.append(_env(f"r{i}", p0=1.0, tau_p=20_000.0, stage_onset=0))
+        if rem > 0:
+            envs.append(_env("r_rem", p0=rem, tau_p=20_000.0, stage_onset=0))
+        t_cross = find_next_crossing(envs, 0, params, max_horizon_ms=10_000)
+        assert t_cross is not None, f"{label}: volition deadlocked"
+        assert 850 <= t_cross <= 1_550, f"{label}: brake window {t_cross}ms out of [850, 1550]"
+        assert t_cross > 750, f"{label}: shorter than LLMConflictJudge timeout"
+
+
+def test_v2_strict_gt_theta_max_boundary() -> None:
+    params = ValveParams(theta_max=0.78)
+    busy = [_env(f"b{i}", p0=1.0, tau_p=100_000.0, stage_onset=0) for i in range(5)]
+    eq_pulse = _env("eq", onset=0, p0=0.85, u0=0.78, tau_p=6_000.0, tau_u=1500.0)
+    hi_pulse = _env("hi", onset=0, p0=0.85, u0=0.82, tau_p=6_000.0, tau_u=1500.0)
+    th0, _ = theta(busy, 0, params)
+    assert math.isclose(th0, 0.78)
+    assert not (urgency(eq_pulse, 0) > th0)
+    assert urgency(hi_pulse, 0) > th0
+    assert find_next_crossing([*busy, eq_pulse], 0, params, max_horizon_ms=5_000) is None
+    assert find_next_crossing([*busy, hi_pulse], 0, params, max_horizon_ms=5_000) == 1
+
+
+def test_v2_crossing_finds_tau_u_and_abs_refractory_and_root_decay_breakpoints() -> None:
+    params = ValveParams()
+    # Companion on stage must NOT contribute to theta.
+    root = _env("root", onset=0, p0=0.90, tau_p=6_000.0, stage_onset=0)
+    companions = [
+        _env(f"c{i}", onset=0, p0=0.90, u0=0.0, tau_p=20_000.0, anchor_id="root", stage_onset=0)
+        for i in range(5)
+    ]
+    th_with, p_sum_with = theta([root, *companions], 0, params)
+    th_only, p_sum_only = theta([root], 0, params)
+    assert math.isclose(th_with, th_only)
+    assert math.isclose(p_sum_with, p_sum_only)
+
+    # Candidate with min_refire_interval_ms=800 must stay 0 before 800ms and cross after 800ms.
+    cand = _env(
+        "abs",
+        onset=0,
+        p0=0.8,
+        u0=0.0,
+        tau_p=20_000.0,
+        tau_r=200.0,
+        kappa=0.90,
+        tau_kappa=30_000.0,
+        min_refire_ms=800,
+        stage_onset=0,
+        fired=1,
+        last_fired=0,
+    )
+    assert urgency(cand, 799) == 0.0
+    assert urgency(cand, 800) == 0.0
+    t_cross = find_next_crossing([cand], 0, params, max_horizon_ms=5_000)
+    assert t_cross is not None and t_cross > 800
+    assert urgency(cand, t_cross) > theta([cand], t_cross, params)[0]
+    assert urgency(cand, t_cross - 1) <= theta([cand], t_cross - 1, params)[0]
